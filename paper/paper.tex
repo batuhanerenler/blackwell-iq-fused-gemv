@@ -1,0 +1,123 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{Reaching 95\% of Measured GDDR7 Bandwidth on Consumer Blackwell GPUs:\\
+Lossless Mixed-Precision IQ/K-Quant CUDA Kernel Fusion and Full-Stack 128K-Context Optimization for 30B LLMs}}
+
+\author{Batuhan Erenler\\
+\texttt{https://github.com/batuhanerenler/blackwell-iq-fused-gemv}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Deploying 30B-class reasoning and coding language models locally on consumer 16\,GB GPUs with 128K context requires extreme mixed-precision quantization such as Guided Sensitivity Quantization with Rate-Constrained Optimization (GSQ-RCO), which assigns heterogeneous 1.5-to-4-bit formats (\texttt{IQ1\_S/M}, \texttt{IQ2\_XXS/XS/S}, \texttt{IQ3\_XXS/S}, \texttt{IQ4\_XS}, \texttt{Q2\_0}, \texttt{Q2\_K}, \texttt{Q3\_K}) across individual layers. On NVIDIA Blackwell (\texttt{sm\_120a}, RTX 5070 Ti 16\,GB), stock \texttt{llama.cpp} CUDA kernels suffer from Kepler-emulated integer sign unpacking ($\sim$210 SASS instructions per 8 \texttt{DP4A}), L1 cache contention from global lookup tables (LUTs), and broken FFN \texttt{up+gate+SwiGLU} fusion whenever paired projections have different quantization types (43 of 52 layers in Muse Glimmer 1.5 30B). We measure the true 512\,MB read-only GDDR7 ceiling (807.9\,GB/s, establishing a realistic end-to-end physical ceiling of $\sim$74.4\,tok/s for 9.924\,GB of GPU weights) and introduce a strictly lossless full-stack optimization suite and custom \texttt{sm\_120a} CUDA kernels: zero-carry two's-complement sign negation exploiting verified nonzero IQ LUT bounds ($[1, 62]$), aligned 32-bit funnelshift weight loads, single-\texttt{DP4A} \texttt{Q3\_K} unpacking ($16 \to 8$), static \texttt{\_\_shared\_\_} LUT caching (\texttt{LDS}), a unified 52/52-layer mixed-precision fused FFN and dual-output attention kernel (sequential two-K-loop register isolation, $\le 64$ regs, \texttt{LOCAL:0}, 755--788\,GB/s), and fused \texttt{unary\_mul} with inline \texttt{block\_q8\_1} scratch output. Combined with native \texttt{sm\_120a} compilation, FP8 unified 128K KV cache, and zero-VRAM \texttt{ngram-mod} speculative decoding, idle decode rises from 61.8\,tok/s (CUDA 12.4 PTX) and 65.40\,tok/s (stock native \texttt{sm\_120a}) to \textbf{70.83 $\pm$ 0.36\,tok/s} (+14.6\% overall, +8.3\% over native \texttt{sm\_120a}, $\sim$95\% of measured silicon bandwidth), live server decode improves +12.5\% (56.66 $\to$ 63.73\,tok/s), and \texttt{ngram-mod} code editing reaches \textbf{176.35\,tok/s}, with \textbf{0.0000 perplexity delta} ($2.6624$ vs.\ $2.6624$ at $b=1$) and 100\% character-identical deterministic outputs.
+\end{abstract}
+
+\section{Introduction}
+Sensitivity-aware mixed-precision quantization methods such as GSQ-RCO (\texttt{Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3\_XXS}, 27.85B parameters, 99.7\% BF16 recovery) enable 30B-class models to reside in 9.24\,GiB of GPU VRAM (with the 2.50\,GiB BF16 embedding table in host RAM), leaving sufficient headroom on a 16\,GB RTX 5070 Ti for a 128K-token context window. However, stock \texttt{ggml-cuda} kernels underutilize Blackwell's GDDR7 subsystem due to legacy PTX JIT builds, instruction-heavy LUT dequantization, and same-type fusion constraints violated by 82.7\% of GSQ-RCO FFN layers.
+
+\section{Hardware Roofline and GSQ-RCO Anatomy}
+\subsection{True GDDR7 Read-Only Bandwidth Ceiling}
+While RTX 5070 Ti advertises 896\,GB/s nominal GDDR7 bandwidth (256-bit @ 28\,Gbps), a 512\,MB read-only \texttt{float4} streaming benchmark (\texttt{bench\_stream.cu}, $>10\times$ the 48\,MB L2 cache) measures a sustained ceiling of \textbf{807.9\,GB/s} (90.2\% efficiency; the large contiguous 714\,MB \texttt{IQ4\_XS} LM head reaches 845.6\,GB/s). Reading 9.924\,GB of GPU weights alone requires at least $9.924 / 807.9 = 12.28\,\text{ms/tok}$ (81.4\,tok/s). Adding $\sim$1.15\,ms/tok of mandatory non-GEMV operations (52 FlashAttention passes, 104 FP8 KV writes, 208 RMSNorm/RoPE ops, 52 gated-attention multiplications) establishes a realistic physical silicon ceiling of \textbf{$\sim$13.43\,ms/tok ($\sim$74.4\,tok/s)}.
+
+\subsection{Heterogeneous GSQ-RCO Tensor Distribution}
+Inspecting the GGUF header (\texttt{inspect\_gguf\_types.py}) shows that GPU weight bytes are distributed across 13 formats: \texttt{IQ3\_S} (24.1\%, 2.396\,GB), \texttt{IQ3\_XXS} (21.5\%, 2.133\,GB), \texttt{IQ2\_S} (15.8\%, 1.570\,GB), \texttt{Q3\_K} (9.0\%, 0.896\,GB), \texttt{IQ4\_XS} (8.9\%, 0.886\,GB), \texttt{Q2\_K} (7.0\%, 0.691\,GB), \texttt{IQ2\_XS} (3.9\%), \texttt{IQ2\_XXS} (2.4\%), \texttt{Q8\_0} (1.9\%), \texttt{Q2\_0} (1.8\%), and \texttt{IQ1\_M/IQ1\_S/Q4\_K} (3.5\%). Crucially, only 9 of 52 layers have identical \texttt{ffn\_up} and \texttt{ffn\_gate} types; the remaining 43 layers mix formats, blocking stock \texttt{llama.cpp} SwiGLU fusion and incurring 86 extra kernel launches and 10.3\,MB of intermediate FP32 traffic per token.
+
+\section{Full-Stack Lossless Optimizations}
+\begin{enumerate}
+\item \textbf{Native \texttt{sm\_120a} Compilation:} Building \texttt{llama.cpp} (\texttt{9835ebd}) with CUDA 13.0, \texttt{CMAKE\_CUDA\_ARCHITECTURES=120-real}, \texttt{GGML\_NATIVE=ON} (AVX-512), and selective FlashAttention quant matrices eliminates $\sim$90\,s PTX JIT startup and lifts decode from 61.8 to 65.40\,tok/s (+5.8\%).
+\item \textbf{128K FP8 Unified KV Cache:} Combining \texttt{-fa on}, \texttt{-ctk f8\_e4m3 -ctv f8\_e4m3}, and \texttt{--kv-unified -np 2 -c 131072} fits 128K context alongside the 9.24\,GiB model inside 16\,GB VRAM.
+\item \textbf{Zero-VRAM Speculative Decoding (\texttt{ngram-mod}):} Requires 0\,MB extra VRAM and verifies context n-gram drafts losslessly in multi-token passes, reaching 176.35\,tok/s on code-editing workloads.
+\end{enumerate}
+
+\section{Custom Blackwell \texttt{sm\_120a} CUDA Kernels}
+\subsection{Zero-Carry Bytewise Sign Negation}
+SASS disassembly of stock \texttt{IQ3\_XXS} reveals $\sim$210 instructions per 8 \texttt{IDP} (\texttt{DP4A}), dominated by Kepler-emulated \texttt{\_\_vcmpne4}/\texttt{\_\_vsub4} ($\sim$14 ops per 4 weights) and \texttt{LDG.E.U16} loads. Exhaustive verification of all five \texttt{IQ2}/\texttt{IQ3} LUTs confirms strict positivity: \texttt{iq2xxs/xs/s\_grid} $\in [8,43]$, \texttt{iq3xxs\_grid} $\in [4,62]$, \texttt{iq3s\_grid} $\in [1,15]$.
+
+\begin{proposition}[Zero-Carry Bytewise Negation]
+For packed unsigned bytes $g=(g_3,g_2,g_1,g_0)$ with $1 \le g_k \le 127$ and 4-bit sign mask $s \in [0,15]$, let
+\begin{align*}
+\text{ones} &= (s \cdot \texttt{0x00204081u}) \ \& \ \texttt{0x01010101u},\\
+y &= (g \oplus (\text{ones} \cdot \texttt{0xFFu})) + \text{ones}.
+\end{align*}
+Then byte $k$ of $y$ equals $-g_k \bmod 256$ if bit $k$ of $s$ is $1$, else $g_k$, with zero inter-byte carry.
+\end{proposition}
+\begin{proof}
+Multiplying $s$ by $1 + 2^7 + 2^{14} + 2^{21}$ aligns bit $k$ of $s$ to bit $8k$ without overflow (max byte sum \texttt{0xE3}), isolating $s_k$ in byte $k$ of $\text{ones}$. When $s_k=1$, $(255-g_k)+1 = 256-g_k \le 255$ because $g_k \ge 1$, preventing any carry into byte $k+1$.
+\end{proof}
+
+\subsection{Aligned Funnelshift Loads and Single-\texttt{DP4A} \texttt{Q3\_K}}
+For 2-byte-aligned structs (\texttt{IQ3\_XXS}, \texttt{IQ3\_S}, \texttt{IQ2\_XS}, \texttt{Q3\_K}) where $[p-2, p+9]$ stays within block bounds, \texttt{load\_u32x2\_b2} replaces four \texttt{LDG.E.U16} loads with aligned 32-bit loads and \texttt{\_\_funnelshift\_r(..., 16)}. For \texttt{Q3\_K}, computing $(v_\text{il} \mid v_\text{ih}) - 4$ via
+\[
+q_3 = v_\text{il} \mid \big(((\sim(v_h \gg i)) \ \& \ \texttt{0x01010101u}) \cdot \texttt{0xFCu}\big)
+\]
+packs signed values in $[-4,3]$ without inter-byte carry ($1\times 252 < 256$), halving \texttt{Q3\_K} \texttt{DP4A} count from 16 to 8.
+
+\subsection{Static Shared-Memory LUTs and Blackwell MMVQ Tuning}
+On \texttt{MMVQ\_PARAMETERS\_BLACKWELL} (\texttt{cc == 1200}), each 128-thread CTA cooperatively loads \texttt{iq3xxs\_grid} (1\,KB) or \texttt{iq3s\_grid} (2\,KB) into static \texttt{\_\_shared\_\_} memory and passes it without global-pointer ternaries, guaranteeing direct \texttt{LDS} emission. Setting \texttt{small\_k = false} and \texttt{rpb = 2} for \texttt{IQ2/IQ3/IQ4\_XS} avoids occupancy collapse on $K=4096$ and amortizes LUT setup across two rows.
+
+\subsection{52/52-Layer Mixed-Precision Fused FFN and Dual Attention}
+All 11 GSQ-RCO FFN formats map a 256-element superblock onto 8 threads (\texttt{lane8 = tid \& 7}): ten formats satisfy $q_i / \text{vdr} = 8$, while 64-element \texttt{Q2\_0} maps four blocks per superblock via \texttt{kbx*4 + (lane8>>1)} and \texttt{y\_sb + (lane8 \& \textasciitilde 1)}. Canonicalizing pairs ($t_a \le t_b$) yields 66 compact \texttt{ncols\_dst=1} kernels in \texttt{mmvq-mixed.cu}. Using 4-warp cooperative \texttt{rpb = 2} with \emph{two sequential K-loops} (matrix $A$ then matrix $B$) drops registers from 80--96 to 56--64 (\texttt{LOCAL:0}, 8--9 CTAs/SM), eliminates DRAM row-buffer thrashing, keeps the 7.5\,KB \texttt{Q8\_1} input hot in L1, and achieves 755--788\,GB/s across all 52 layers. Reusing the exact same kernel with an optional second output pointer fuses mixed-precision \texttt{attn\_q + attn\_gate} pairs in \texttt{ggml\_cuda\_mul\_mat\_vec\_q\_group}.
+
+\subsection{Fused \texttt{unary\_mul} with Inline \texttt{Q8\_1} Convert Scratch}
+Extending \texttt{TAG\_CONVERT\_SCRATCH} to \texttt{\{UNARY, MUL\}} (\texttt{sigmoid/silu/softplus * x}) writes bit-exact \texttt{block\_q8\_1} rows via warp-32 reductions inside \texttt{unary\_gated\_q8\_1\_kernel}, removing all 52 \texttt{quantize\_row\_q8\_1\_cuda} launches before \texttt{attn\_output} (+20\% faster \texttt{attn\_output}).
+
+\section{Experimental Results}
+\begin{table}[t]
+\centering
+\caption{Cold-VRAM (~350\,MB ring = $7\times$ L2) microkernel speedups on RTX 5070 Ti (\texttt{max\_abs\_err = 0.0}).}
+\label{tab:micro}
+\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel \& Shape & Ref ($\mu$s / GB/s) & Opt ($\mu$s / GB/s) & Gain \\
+\midrule
+\texttt{IQ3\_XXS} $6656\times 19968$ & 74.2 / 687.2 & \textbf{63.9 / 797.1} & +16.0\% \\
+\texttt{IQ3\_S} $6656\times 19968$   & 85.0 / 672.9 & \textbf{72.1 / 793.5} & +17.9\% \\
+\texttt{IQ2\_S} $6656\times 19968$   & 63.9 / 668.0 & \textbf{53.5 / 798.0} & +19.4\% \\
+\texttt{IQ3\_S} $4096\times 6656$    & 18.8 / 625.6 & \textbf{17.4 / 675.3} & +8.0\% \\
+\texttt{IQ4\_XS} $6656\times 202048$ & 867.4 / 824.6 & \textbf{845.8 / 845.6} & +2.5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{End-to-end \texttt{tg128} progression on Muse Glimmer 1.5 30B GSQ-RCO (RTX 5070 Ti, \texttt{f8\_e4m3} KV, idle GPU).}
+\label{tab:e2e}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Configuration & \texttt{tg128} (tok/s) & ms/tok \\
+\midrule
+Stock CUDA 12.4 (\texttt{sm\_90} PTX) & 61.80 & 16.18 \\
+Stock Native \texttt{sm\_120a} (CUDA 13.0) & 65.40 $\pm$ 0.44 & 15.29 \\
++ Zero-carry IQ + Funnelshift + SMEM LUT & 68.61 $\pm$ 0.75 & 14.58 \\
++ \texttt{small\_k = false} (Blackwell table) & 69.05 $\pm$ 0.13 & 14.48 \\
++ \texttt{IQ3\_S} \texttt{rpb = 2} & 69.56 $\pm$ 0.03 & 14.38 \\
++ 52/52 Mixed Fused FFN (B2, sequential) & 70.77 $\pm$ 0.05 & 14.13 \\
++ \texttt{unary\_q8\_1} + Dual Attn + \texttt{Q3\_K} 1-DP4A & \textbf{70.83 $\pm$ 0.36} & \textbf{14.12} \\
+\midrule
+Measured Physical Ceiling (807.9\,GB/s) & $\sim$74.4 & $\sim$13.43 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:micro} and Table~\ref{tab:e2e} summarize microkernel and end-to-end gains. In live \texttt{llama-server} testing (\texttt{--spec-type ngram-mod}, under active desktop load), fresh 160-token generation rose from 56.66 to \textbf{63.73\,tok/s} (+12.5%) and code editing reached \textbf{176.35\,tok/s} (vs.\ 167.81\,tok/s stock, identical 145/242 draft acceptance). Perplexity matched identically at both $b=1$ (\textbf{2.6624 $\pm$ 0.34439}, pass time 4.41 $\to$ 3.90\,s) and $b=256$ (\textbf{2.6546 $\pm$ 0.34452}), with 100\% character-identical greedy outputs. Notably, $b=1$ perplexity testing caught a real \texttt{uint16\_t*} pointer-stride bug in \texttt{block\_iq2\_xs::qs} before deployment.
+
+\section{Negative Results on Blackwell \texttt{sm\_120}}
+Six candidate optimizations regressed on real hardware and were rejected: (1) ternary mixing of \texttt{\_\_shared\_\_} and global LUT pointers ($-2.09$\,tok/s due to generic \texttt{LD}); (2) disabling SMEM LUT ($-1.43$\,tok/s and $8\times$ higher jitter); (3) 8\,KB SMEM LUT for \texttt{IQ2\_S} ($-23.5\%$); (4) \texttt{small\_k = true} on $K=4096$ ($-51\%$ microkernel); (5) \texttt{prefetch.global.L2} on GDDR7 ($-0.86$\,tok/s); and (6) coarse 32-row/CTA (624 CTAs, 80--96 regs, $-3.33$\,tok/s), 1-warp/row ($-2.28$\,tok/s), or 2$\times$2-pass ($-2.45$\,tok/s) mixed FFN mappings.
+
+\section{Conclusion}
+Hardware-grounded CUDA optimization—combining bit-exact zero-carry arithmetic, static shared-memory LUTs, and 52/52-layer mixed-precision FFN/attention fusion—achieves \textbf{70.83\,tok/s} ($\sim$95\% of measured GDDR7 bandwidth) and \textbf{176.35\,tok/s} with lossless \texttt{ngram-mod} speculation on a 16\,GB RTX 5070 Ti at 128K context, with zero numerical drift.
+
+\end{document}

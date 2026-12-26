@@ -1,0 +1,46 @@
+In modern GPU architectures such as NVIDIA Blackwell (SM 12.0), memory-bandwidth-bound matrix-vector multiplication (GEMV) during autoregressive LLM decoding relies on maximizing sustained GDDR7 throughput while minimizing warp stall cycles from integer dequantization and lookup-table indirection. For mixed-precision quantized models trained with Guided Sensitivity Quantization and Rate-Constrained Optimization (GSQ-RCO), different projection matrices within the same transformer layer frequently adopt distinct quantization formats such as IQ3_S, IQ3_XXS, IQ2_S, Q3_K, and Q2_K.
+
+Consider the following C++20 implementation of a lock-free ring buffer with acquire-release memory ordering and cache-line padding to prevent false sharing between producer and consumer threads:
+
+```cpp
+#include <atomic>
+#include <array>
+#include <cstddef>
+#include <optional>
+
+template <typename T, std::size_t N>
+class SpscRingBuffer {
+    static_assert((N & (N - 1)) == 0, "Capacity must be a power of two");
+    static constexpr std::size_t kMask = N - 1;
+
+    alignas(64) std::atomic<std::size_t> head_{0};
+    alignas(64) std::atomic<std::size_t> tail_{0};
+    alignas(64) std::array<T, N> buffer_{};
+
+public:
+    bool try_push(const T& item) noexcept {
+        const auto h = head_.load(std::memory_order_relaxed);
+        const auto next = (h + 1) & kMask;
+        if (next == tail_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        buffer_[h] = item;
+        head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    std::optional<T> try_pop() noexcept {
+        const auto t = tail_.load(std::memory_order_relaxed);
+        if (t == head_.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        T item = buffer_[t];
+        tail_.store((t + 1) & kMask, std::memory_order_release);
+        return item;
+    }
+};
+```
+
+When analyzing numerical precision across quantized inner products, every byte in the IQ3_XXS grid lies strictly in the interval [4, 62], and every byte in the IQ3_S grid lies strictly in [1, 15]. Because zero never occurs in these lookup tables, two's-complement negation of a packed 4-byte unsigned word under a 4-bit sign mask s can be computed without any inter-byte carry propagation: each sign bit expands to a byte of 0x01 or 0x00, multiplying by 0xFF yields the XOR mask, and adding the bit vector completes the negation identically for every lane. Similarly, for Q3_K 3-bit signed values in [-4, 3], combining the 2-bit low nibble with an inverted high-bit mask multiplied by 0xFC eliminates the auxiliary constant DP4A pass while preserving bit-exact integer dot products.
+
+Finally, fusing mixed-precision feed-forward projections up(x) and gate(x) together with SwiGLU activation eliminates two intermediate FP32 global memory writes, two FP32 reads, and two kernel launches per transformer layer, keeping the quantized Q8_1 activation vector resident in L1 cache across both weight streams.

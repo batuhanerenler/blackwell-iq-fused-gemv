@@ -1,0 +1,14 @@
+*.exe
+*.dll
+*.obj
+*.exp
+*.lib
+*.pdb
+*.log
+*.pdf
+*.aux
+*.out
+*.toc
+build/
+__pycache__/
+*.gguf
