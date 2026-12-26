@@ -1,9 +1,9 @@
-# Reaching 95% of Measured GDDR7 Bandwidth and Beyond: Lossless Single- and Multi-Token Mixed-Precision IQ/K-Quant CUDA Kernel Fusion on Consumer Blackwell GPUs (v2.0)
+# Breaking the 74 tok/s GDDR7 Wall on 16 GB Blackwell: Lossless Single-/Multi-Token IQ/K-Quant CUDA Kernel Fusion, DFlash-2 Dynamic Drafting, and 128K Scaling (v3.0)
 
 **Author:** Batuhan Erenler  
 **Date:** December 2026  
 **Target Hardware:** NVIDIA GeForce RTX 5070 Ti 16 GB (`sm_120a`, Blackwell, 70 SMs, 48 MB L2, 896 GB/s nominal GDDR7)  
-**Target Model:** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` (27.85B params, 9.924 GB GPU weights, 13 mixed quant formats, 128K context)  
+**Target Model:** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` (27.85B params, 9.924 GB GPU weights, 13 mixed quant formats, 128K context) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.755 GiB, 5 layers, 2048 sliding-window KV)  
 **Base Commit:** `ggml-org/llama.cpp` @ `9835ebd` (CUDA Toolkit 13.0.88, Driver 610.88 / CUDA 13.3 runtime)  
 **Repository:** https://github.com/batuhanerenler/blackwell-iq-fused-gemv  
 
@@ -11,9 +11,9 @@
 
 ## Abstract
 
-Deploying 30B-class reasoning and coding models locally on consumer 16 GB GPUs with 128K context windows requires heterogeneous 1.5-to-4-bit quantization such as GSQ-RCO, where 43 of 52 transformer layers pair mismatched quantization formats (`ffn_up->type != ffn_gate->type`). We establish both the **measured GDDR7 hardware roofline** (**807.9 GB/s** on a 512 MB read-only stream, giving a **~74.4 tok/s** physical single-token ceiling) and the **empirical Shannon entropy bound** across all 8 GSQ-RCO weight formats (**97.25%–99.78% information density**, leaving only **0.22%–2.75%** lossless compression headroom—mathematically proving lossless entropy codecs cannot break the single-token DRAM wall and that multi-token amortization is the sole lossless path beyond 74.4 tok/s).
+Deploying 30B-class reasoning and coding models locally on consumer 16 GB GPUs with 128K context windows requires heterogeneous 1.5-to-4-bit quantization such as GSQ-RCO, where 43 of 52 transformer layers pair mismatched quantization formats (`ffn_up->type != ffn_gate->type`). We first establish both the **measured GDDR7 hardware roofline** (**807.9 GB/s** on a 512 MB read-only stream, giving a **~74.4 tok/s** physical single-token ceiling) and the **empirical Shannon entropy bound** across all 8 GSQ-RCO weight formats (**97.25%–99.78% information density**, leaving only **0.22%–2.75%** lossless compression headroom—mathematically proving lossless entropy codecs cannot break the single-token DRAM wall and that multi-token amortization is the sole lossless path beyond 74.4 tok/s).
 
-In **v2.0**, we extend our strictly lossless Blackwell `sm_120a` kernel suite with **single-dequant multi-column (`ncols_dst = 2..8`) kernels** across six IQ formats (`IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_XS`), **`rpb = 2` hybrid mixed-precision FFN/attention fusion (`ne11 = 1..2`)**, **`IQ2_XXS` 2 KB static `__shared__` LUT caching (`REG: 63 → 56`)**, and **streaming `Q2_K` registers (`REG: 56 → 55`)**. This eliminates v1.0's multi-token register explosion (`REG: 163 → 100` at $n=4$, `241 → 142` at $n=8$), delivering **70.83 ± 0.36 tok/s** idle single-token decode (**95.2% of measured silicon bandwidth**, +14.6% vs CUDA 12.4 PTX), **+2.4% to +8.4% faster than Stock** (and **+9.6% to +31.9% faster than v1.0**) across every batch size $b \in \{2,3,4,6,8\}$, **223.03 tok/s** live `ngram-mod` code editing (+9.6% vs Stock, +5.5% vs v1.0), and **106.91 agg tok/s** concurrent `-np 2` serving (+17.2% vs v1.0)—with **0.00000 perplexity delta across all 7 batch sizes (`b = 1, 2, 3, 4, 6, 8, 256`)** and **100% character-identical deterministic outputs**. We also document **11 empirical negative ablations** on real `sm_120a` silicon.
+Building on our strictly lossless Blackwell `sm_120a` kernel suite—which reaches **70.83 ± 0.36 tok/s** idle single-token decode (**95.2%** of measured silicon bandwidth), eliminates v1.0's multi-token register cliff via **single-dequant multi-column (`ncols_dst = 2..8`) IQ kernels** (`REG: 163 → 100` at $n=4$, `241 → 142` at $n=8$), and fuses 52/52-layer mixed-precision FFN and dual attention for `ne11 = 1..2` with **0.00000 perplexity delta across all 7 batch sizes (`b = 1, 2, 3, 4, 6, 8, 256`)**—**v3.0** breaks decisively past the 74.4 tok/s DRAM ceiling inside 16 GB VRAM by pairing our multi-token kernels with **DFlash-2 block-diffusion speculative decoding** and a **confidence-gated dynamic draft cutoff (`--spec-draft-p-min 0.50`)**. Exploiting DFlash-2's 2048-token sliding-window KV cache (**only 90 MiB F16 at 128K `-np 2`**), all **53/53 target layers + 6/6 draft layers** reside 100% on GPU (**15.1–15.3 GiB / 16.3 GiB**, zero CPU offload, zero WDDM spill). Setting `p_min = 0.50` dynamically truncates low-confidence drafts at 4–6 tokens—keeping fresh generation inside our fast `b <= 8` single-dequant `mmvq` kernels—while allowing high-confidence edits to burst to 15-token blocks, delivering **97.4–100.6 tok/s** on zero-context fresh Python coding (+58% to +63% vs `ngram-mod`), **92.9–94.6 tok/s** on fresh Turkish technical prose (+48% to +50%), and **333.3–342.1 tok/s** on code editing (+189% to +197%, **92.7%** acceptance). Finally, we characterize full long-context decode scaling up to **112K filled FP8 KV cache**, demonstrating **74.2% speed retention (`49.11 tok/s`)** thanks to Muse Glimmer's 39 sliding-window / 13 global attention hybrid architecture.
 
 ---
 
@@ -43,63 +43,79 @@ In **v2.0**, we extend our strictly lossless Blackwell `sm_120a` kernel suite wi
 | `IQ2_XS` | 0.387 | 3.9% | raw bytes: 7.970/8 | 99.62% | **0.38%** |
 | `IQ2_XXS` | 0.242 | 2.4% | raw bytes: 7.958/8 | 99.48% | **0.52%** |
 
-Unlike BF16 weights (whose 8-bit exponent has ~2.6 bits of entropy, enabling ~30% lossless DFloat11 compression), GSQ-RCO 2–3 bit lattice weights are already packed to **97.25%–99.78% of the Shannon limit** (~2.1% byte-weighted ceiling). Any lossless entropy codec would cost far more than 2% in decode ALU and metadata overhead, proving that **multi-token amortization (`n = 2..8`)** is the sole lossless mechanism to exceed 74.4 tok/s.
+GSQ-RCO lattice weights sit at **97.25%–99.78% of the first-order Shannon bound** (~2.1% byte-weighted ceiling), proving that lossless weight entropy coding cannot meaningfully break the 74.4 tok/s DRAM ceiling and that **amortizing each 9.924 GB read across $n \ge 2$ verified tokens** is the sole lossless path past it.
 
 ---
 
 ## 2. Custom Blackwell `sm_120a` Kernel Suite (v1.0 + v2.0)
 
-1. **Zero-Carry Two's-Complement Sign Negation (`quantize-unpack.cuh`, `vecdotq.cuh`):**  
-   Verified strict positivity (`[1, 62]`) across all five `IQ2/IQ3` LUTs enables carry-free 5-instruction negation (`ones = (s4 * 0x00204081u) & 0x01010101u; (grid ^ (ones * 0xFFu)) + ones`), cutting sign unpacking from ~14 to 5 SASS instructions (`max_abs_err = 0.0`).
-2. **Aligned 32-Bit Funnelshift Loads (`load_u32x2_b2`) & Single-DP4A `Q3_K` (`16 → 8`) & Streaming `Q2_K`:**  
-   Eliminates 16-bit `LDG.E.U16` sequences on 2-byte-aligned blocks (`IQ3_XXS`, `IQ3_S`, `IQ2_XS`, `Q3_K`), halves `Q3_K` DP4A instructions via carry-free `vil | (((~vh >> i) & 0x01010101u) * 0xFCu)`, and streams `Q2_K` `u0/u1/d8` inside the $i\in[0,3]$ loop (`REG: 56 → 55`).
-3. **Static `__shared__` LUT Caching (`LDS`) + `MMVQ_PARAMETERS_BLACKWELL` (`mmvq.cu`):**  
-   Caches `iq3xxs_grid` (1 KB), `iq3s_grid` (2 KB), and in v2.0 `iq2xxs_grid` (2 KB, `alignas(8)`, `REG: 63 → 56`) in static `__shared__` memory across all `ncols_dst = 1..8`, disables `small_k`, and uses `rpb = 2` on `IQ2/IQ3/IQ4_XS`.
-4. **[v2.0] Single-Dequant Multi-Column Kernels (`vec_dot_*_multi<ncols_dst>`):**  
-   Unpacks only two 4-byte weight words (`w0, w1`) at a time and executes `DP4A` across all `ncols_dst` activation columns before advancing—cutting dequantization ALU by up to 8× and eliminating v1.0's register cliff (`IQ3_XXS`: `REG 163 → 100` at $n=4$, `241 → 142` at $n=8$, `LOCAL: 0`).
-5. **[v2.0] Hybrid Multi-Token Mixed-Precision FFN & Dual Attention (`mmvq-mixed.cu`, `fusion.cu`):**  
-   - `ne11 = 1`: 52/52-layer fused `FFN_UP + FFN_GATE + SwiGLU` and dual `attn_q + attn_gate` across 11 types (66 pairs, `rpb = 2`, two sequential K-loops, `≤ 64` regs, 755–788 GB/s).
-   - `ne11 = 2`: `rpb = 2` single-dequant fused mixed FFN and dual attention across 8 modern types (36 pairs, `REG: 72`, `LOCAL: 0`) with thread-first reduction matching stock `mmvq.cu` for **0.00000 PPL parity**.
-   - `ne11 = 3..8`: Single-dequant `mmvq.cu` (`rpb = 2` + `LDS` SMEM LUTs) beats both Stock and v1.0 while keeping `mmvq-mixed.cu` lean (102 kernels, 43.3 MB DLL).
-6. **Fused `unary_mul` + Inline `block_q8_1` Scratch (`unary.cu`, `fusion.cu`):**  
-   Removes all 52 `quantize_row_q8_1_cuda` launches before `attn_output` (+20% faster `attn_output`).
+1. **Zero-Carry Two's-Complement Sign Negation (`quantize-unpack.cuh`, `vecdotq.cuh`):** Verified positivity (`[1, 62]`) across all five `IQ2/IQ3` LUTs replaces Kepler-emulated `__vcmpne4`/`__vsub4` (~14 ops) with 5 ops (`max_abs_err = 0.0`).
+2. **Aligned 32-Bit Funnelshift Loads (`load_u32x2_b2`), Single-DP4A `Q3_K` (`16 → 8`), & Streaming `Q2_K` (`REG: 56 → 55`).**
+3. **Static `__shared__` LUT Caching (`LDS`) + `MMVQ_PARAMETERS_BLACKWELL`:** Stages `iq3xxs_grid` (1 KB), `iq3s_grid` (2 KB), and `iq2xxs_grid` (2 KB, `REG: 63 → 56`) into static SMEM across `ncols_dst = 1..8`; disables `small_k`; uses `rpb = 2` on `IQ2/IQ3/IQ4_XS`.
+4. **Single-Dequant Multi-Column Kernels (`vec_dot_*_multi<ncols_dst>`):** Keeps only two weight registers (`w0, w1`) live while executing `DP4A` across all `ncols_dst` activation columns, cutting dequantization ALU up to 8× and dropping `IQ3_XXS` registers `163 → 100` ($n=4$) and `241 → 142` ($n=8$), `LOCAL: 0`.
+5. **Hybrid Multi-Token Mixed-Precision FFN & Dual Attention (`mmvq-mixed.cu`, `fusion.cu`):** Fused 52/52-layer `FFN_UP+GATE+SwiGLU` and dual `attn_q+attn_gate` for `ne11 = 1..2` (thread-first FP32 reduction matching Stock to **0.00000 PPL**), handing `ne11 = 3..8` to single-dequant `mmvq.cu`.
+6. **Fused `unary_mul` + Inline `block_q8_1` Scratch (`unary.cu`):** Eliminates 52 `quantize_row_q8_1_cuda` launches before `attn_output`.
 
 ---
 
-## 3. Experimental Results & Zero-Drift Verification
+## 3. Single- & Multi-Token Kernel Results and Zero-Drift Verification
 
-### 3.1 Single-Token Idle `tg128` Progression (RTX 5070 Ti 16 GB, `f8_e4m3` KV)
-
-| Optimization Stage | `tg128` (tok/s) | Latency (ms/tok) | Gain vs Stock `sm_120a` | % Physical Ceiling (74.4) |
-| :--- | ---: | ---: | ---: | ---: |
-| 0. Stock Prebuilt Binary (CUDA 12.4, `sm_90` PTX) | 61.80 | 16.18 | −5.5% | 83.1% |
-| 1. Stock Native `sm_120a` Build (CUDA 13.0 + AVX-512) | 65.40 ± 0.44 | 15.29 | baseline | 87.9% |
-| 2. + Zero-carry IQ2/IQ3 + Funnelshift + SMEM LUT | 68.61 ± 0.75 | 14.58 | +4.9% | 92.2% |
-| 3. + `small_k = false` on `MMVQ_PARAMETERS_BLACKWELL` | 69.05 ± 0.13 | 14.48 | +5.6% | 92.8% |
-| 4. + `IQ3_S rpb = 2` | 69.56 ± 0.03 | 14.38 | +6.4% | 93.5% |
-| 5. + 52/52 Mixed Fused `FFN_UP+GATE+SwiGLU` (B2, 755 GB/s avg) | 70.77 ± 0.05 | 14.13 | +8.2% | 95.1% |
-| 6. + `unary_q8_1` Scratch + Dual `attn_q+gate` + `Q3_K` 1-DP4A | **70.83 ± 0.36** | **14.12** | **+8.3% (+14.6% vs St. 0)** | **95.2%** |
-
-### 3.2 Back-to-Back Stock vs. v1.0 vs. v2.0 Multi-Token & Live Server Verification
-
-| Workload / Batch Size | Stock `sm_120a` | Custom v1.0 | **Custom v2.0** | v2 vs Stock | v2 vs v1 | Exact Parity (`Stock == v2`) |
+| Workload / Batch Size (`f8_e4m3` KV) | Stock `sm_120a` | Custom v1.0 | **Custom v2/v3** | Gain vs Stock | Gain vs v1 | Exact Parity (`Stock == v2/v3`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| PPL `b=1` (256-tok pass) | 4.01 s (63.8 t/s) | 3.78 s (67.7 t/s) | **3.83 s (66.8 t/s)** | +4.7% | −1.3% | `2.6624 ± 0.34439` (**0.0000**) |
-| PPL `b=2` (256-tok pass) | 2.14 s (119.6 t/s) | 2.29 s (111.8 t/s) | **2.09 s (122.5 t/s)** | **+2.4%** | **+9.6%** | `2.6385 ± 0.34002` (**0.0000**) |
-| PPL `b=3` (256-tok pass) | 1.68 s (152.4 t/s) | 1.89 s (135.4 t/s) | **1.55 s (165.2 t/s)** | **+8.4%** | **+21.9%** | `2.6551 ± 0.34396` (**0.0000**) |
-| PPL `b=4` (256-tok pass) | 1.44 s (177.8 t/s) | 1.70 s (150.6 t/s) | **1.36 s (188.2 t/s)** | **+5.9%** | **+25.0%** | `2.6624 ± 0.34700` (**0.0000**) |
-| PPL `b=6` (256-tok pass) | 1.12 s (228.6 t/s) | 1.36 s (188.2 t/s) | **1.11 s (230.6 t/s)** | **+0.9%** | **+22.5%** | `2.6508 ± 0.34479` (**0.0000**) |
-| PPL `b=8` (256-tok pass) | 0.96 s (266.7 t/s) | 1.20 s (213.3 t/s) | **0.91 s (281.3 t/s)** | **+5.5%** | **+31.9%** | `2.6503 ± 0.34465` (**0.0000**) |
-| PPL `b=256` (prefill) | 0.21 s | 0.21 s | **0.23 s** | — | — | `2.6546 ± 0.34452` (**0.0000**) |
-| **Live Server Fresh** (160 tok, `temp=0`) | 59.65 tok/s | 65.95 tok/s | **65.76 tok/s** | **+10.2%** | −0.3% | **100% char-identical** |
-| **Live Server `ngram-mod` Edit** (200 tok) | 203.44 tok/s | 211.31 tok/s | **223.03 tok/s** | **+9.6%** | **+5.5%** | **100% char-identical** (`154/201`) |
-| **Live Server Concurrent `-np 2`** (320 tok) | 102.85 tok/s | 91.20 tok/s | **106.91 tok/s** | **+3.9%** | **+17.2%** | Dual-slot aggregate |
-
-In standalone `llama-bench`, deployed v2.0 achieves `pp2 = 124.54 ± 8.79`, `pp4 = 202.34 ± 12.78`, `pp8 = 289.58 ± 8.84`, and `tg64 = 69.23 ± 2.23 tok/s`.
+| Idle GPU `tg128` (`llama-bench`) | 65.40 ± 0.44 | 70.83 ± 0.36 | **70.83 ± 0.36** | **+8.3%** (+14.6% C12.4) | 0.0% | **95.2%** of 74.4 ceiling |
+| PPL `b=1` (256-tok steady-state) | 4.01 s (63.8 t/s) | 3.78 s (67.7 t/s) | **3.83 s (66.8 t/s)** | +4.7% | −1.3% | `2.6624 ± 0.34439` (**0.00000**) |
+| PPL `b=2` (256-tok steady-state) | 2.14 s (119.6 t/s) | 2.29 s (111.8 t/s) | **2.09 s (122.5 t/s)** | **+2.4%** | **+9.6%** | `2.6385 ± 0.34002` (**0.00000**) |
+| PPL `b=3` (256-tok steady-state) | 1.68 s (152.4 t/s) | 1.89 s (135.4 t/s) | **1.55 s (165.2 t/s)** | **+8.4%** | **+21.9%** | `2.6551 ± 0.34396` (**0.00000**) |
+| PPL `b=4` (256-tok steady-state) | 1.44 s (177.8 t/s) | 1.70 s (150.6 t/s) | **1.36 s (188.2 t/s)** | **+5.9%** | **+25.0%** | `2.6624 ± 0.34700` (**0.00000**) |
+| PPL `b=6` (256-tok steady-state) | 1.12 s (228.6 t/s) | 1.36 s (188.2 t/s) | **1.11 s (230.6 t/s)** | **+0.9%** | **+22.5%** | `2.6508 ± 0.34479` (**0.00000**) |
+| PPL `b=8` (256-tok steady-state) | 0.96 s (266.7 t/s) | 1.20 s (213.3 t/s) | **0.91 s (281.3 t/s)** | **+5.5%** | **+31.9%** | `2.6503 ± 0.34465` (**0.00000**) |
+| PPL `b=256` (prefill) | 0.21 s | 0.21 s | **0.23 s** | — | — | `2.6546 ± 0.34452` (**0.00000**) |
+| Live Server Fresh (160 tok, `temp=0`) | 59.65 tok/s | 65.95 tok/s | **65.76 tok/s** | **+10.2%** | −0.3% | **100% char-identical** |
+| Live Server `ngram-mod` Edit (200 tok) | 203.44 tok/s | 211.31 tok/s | **223.03 tok/s** | **+9.6%** | **+5.5%** | **100% char-identical** |
+| Live Server Concurrent `-np 2` (320 tok) | 102.85 tok/s | 91.20 tok/s | **106.91 tok/s** | **+3.9%** | **+17.2%** | Dual-slot aggregate |
 
 ---
 
-## 4. Eleven Empirically Rejected Optimizations on Blackwell `sm_120a`
+## 4. [v3.0] Breaking the 74.4 tok/s Wall: DFlash-2 + `p_min` Dynamic Cutoff & 112K Scaling
+
+### 4.1 16 GB VRAM Fit at 128K Context (`-np 2 --kv-unified`)
+`dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.755 GiB, 2.8B params, 5 layers, `block_size=16`, target feature layers `[2,14,26,38,50]`) applies a **2048-token sliding window on all 5 layers**. With `-ctkd f16 -ctvd f16` (FP8 KV is unsupported for `dflash` architecture), total draft KV allocation is only **90 MiB** (plus 260 MiB 5-layer feature buffer and shared 464 MiB compute buffer). Under `--fit on --fit-target 512`, **53/53 target layers + 6/6 draft layers** remain 100% on GPU at **15.11–15.29 GiB / 16.30 GiB** (~706–934 MiB free), matching 16K-context throughput to within 1% (zero Windows WDDM RAM spill).
+
+### 4.2 Confidence-Gated Dynamic Cutoff (`--spec-draft-p-min`) Sweep (512 Tokens, 128K `-np 2`)
+
+| Configuration (`draft-dflash`, `n_max=15`) | Fresh Python (`fresh_code`) | Fresh Turkish (`fresh_tr`) | Code Editing (`code_edit`) | Acceptance (`Code / TR / Edit`) |
+| :--- | ---: | ---: | ---: | :--- |
+| Baseline `none` (no speculative) | 68.26 tok/s | 65.49 tok/s | 66.25 tok/s | — |
+| Baseline `ngram-mod` (v2.0 default) | 61.84 tok/s | 62.94 tok/s | 115.34 tok/s | `18.8% / 18.8% / 80.3%` |
+| DFlash-2 `n_max=7, p_min=0.00` | 94.76 tok/s | 99.65 tok/s | 129.60 tok/s | `35.1% / 36.4% / 53.0%` |
+| DFlash-2 `n_max=15, p_min=0.00` | 91.25 tok/s | 85.76 tok/s | 235.31 tok/s | `17.5% / 16.1% / 59.9%` |
+| DFlash-2 `n_max=15, p_min=0.30` | 88.26 tok/s | 80.33 tok/s | 335.21 tok/s | `26.4% / 25.3% / 89.1%` |
+| **DFlash-2 `n_max=15, p_min=0.50` (optimal)** | **97.43–100.57 tok/s** | **92.88–94.58 tok/s** | **333.28–342.09 tok/s** | **`52.2% / 46.5% / 92.7%`** |
+| DFlash-2 `n_max=15, p_min=0.60` | 100.05 tok/s | 86.00 tok/s | 240.29 tok/s | `61.8% / 65.0% / 93.4%` |
+| DFlash-2 `n_max=15, p_min=0.80` | 83.16 tok/s | 90.66 tok/s | 325.64 tok/s | `85.1% / 80.2% / 98.5%` |
+
+### 4.3 Back-to-Back Kernel Synergy Under DFlash-2 (`n_max=15, p_min=0.50`)
+
+| CUDA Backend (`ggml-cuda.dll`) | Fresh Python | Fresh Turkish | Code Editing | Draft Acceptance (All 3 Identical!) |
+| :--- | ---: | ---: | ---: | :--- |
+| Stock Native `sm_120a` | 96.82 tok/s | 91.85 tok/s | 333.94 tok/s | `354/678` · `347/747` · `473/510` |
+| Custom v1.0 | 89.67 tok/s (**−7.4%**) | 86.88 tok/s (**−5.4%**) | 338.47 tok/s | `354/678` · `347/747` · `473/510` |
+| **Custom v2/v3 (Single-Dequant)** | **98.00 tok/s (+9.3% v1)** | **92.95 tok/s (+7.0% v1)** | **339.90 tok/s (+1.8% Stk)** | **`354/678` · `347/747` · `473/510`** |
+
+Because `p_min=0.50` dynamically lands fresh-token verification batches in `b = 4..8`, v1.0 suffered a **−7.4% regression** from its multi-column register cliff (`REG: 163/241`), while our single-dequant kernels recover **+9.3% over v1.0** and beat Stock across every workload with **100% identical draft acceptance counts**.
+
+### 4.4 Full Long-Context Scaling (`0 → 112K` Filled KV Cache)
+
+| Filled KV Depth (`llama-bench -d`, `-fa 1 -ctk f8_e4m3 -ctv f8_e4m3`) | `0` | `4,096` | `16,384` | `32,768` | `65,536` | `114,688` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Single-token `tg64` (tok/s)** | **66.19 ± 1.66** | **63.50 ± 1.57** | **61.45 ± 1.45** | **60.35 ± 1.67** | **54.47 ± 1.46** | **49.11 ± 1.91** |
+| **Throughput Retained** | 100.0% | **95.9%** | **92.8%** | **91.2%** | **82.3%** | **74.2%** |
+
+Muse Glimmer's 39 sliding-window + 13 global attention layers combined with FP8 FlashAttention retain **91.2% of empty-context speed at 32K** and **74.2% at 112K filled tokens** inside 16 GB VRAM.
+
+---
+
+## 5. Eleven Empirically Rejected Optimizations on Blackwell `sm_120a`
 
 | Rejected Candidate | Measured Impact | Hardware Root Cause on RTX 5070 Ti (`sm_120a`) |
 | :--- | ---: | :--- |
