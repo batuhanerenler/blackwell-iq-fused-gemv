@@ -6,6 +6,7 @@
 *.pdb
 *.log
 *.pdf
+!paper/paper.pdf
 *.aux
 *.out
 *.toc

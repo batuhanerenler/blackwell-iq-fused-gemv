@@ -6,7 +6,7 @@
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%20%7C%20sm__120a-76B900.svg)](#build-from-source-patch)
 [![Verification](https://img.shields.io/badge/PPL%20Delta-0.0000%20(Bit--Exact)-brightgreen.svg)](#verification--zero-quality-loss)
 
-📄 **Technical Paper:** [Read Markdown Paper (`paper/paper.md`)](paper/paper.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex)  
+📄 **Technical Paper:** **[Read PDF (`paper/paper.pdf`)](paper/paper.pdf)** · [Markdown (`paper/paper.md`)](paper/paper.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex)  
 📦 **Prebuilt Windows Release (RTX 50xx / CUDA 13.0):** [GitHub Releases (`v1.0.0`)](https://github.com/batuhanerenler/blackwell-iq-fused-gemv/releases)
 
 ---
