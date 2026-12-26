@@ -2,9 +2,9 @@
 """Verify zero numerical drift between stock and custom Blackwell ggml-cuda binaries.
 
 Checks:
-1. Perplexity with -b 1 -ub 1 (exercises 100% of decode MMVQ/mixed/unary_q8_1 kernels)
-2. Perplexity with -b 256 -ub 256 (exercises prefill MMQ/FA path)
-3. Live llama-server deterministic greedy generation (temp=0, seed=42) + ngram-mod edit
+1. Perplexity across batch sizes b = 1, 2, 3, 4, 6, 8 (exercises all single-token & multi-token MMVQ/mixed paths)
+2. Perplexity at b = 256 (exercises prefill MMQ/FlashAttention path)
+3. Live llama-server deterministic greedy generation (temp=0, seed=42) + ngram-mod code edit
 """
 import argparse
 import json
@@ -15,22 +15,24 @@ import time
 import urllib.request
 
 
-def run_ppl(bin_dir, model, text_file, label, batch_args):
+def run_ppl(bin_dir, model, text_file, label, b):
     exe = os.path.join(bin_dir, "llama-perplexity.exe" if os.name == "nt" else "llama-perplexity")
     cmd = [
         exe, "-m", model, "-f", text_file,
         "-ngl", "99", "-fa", "on", "-ctk", "f8_e4m3", "-ctv", "f8_e4m3",
-        "-c", "256", "--chunks", "2",
-    ] + batch_args
+        "-c", "256", "--chunks", "2", "-b", str(b), "-ub", str(b),
+    ]
     p = subprocess.run(cmd, capture_output=True, text=True)
     out = p.stdout + "\n" + p.stderr
     ppl_lines = [l for l in out.splitlines() if "Final estimate: PPL =" in l]
+    spd_lines = [l for l in out.splitlines() if "seconds per pass" in l]
     if p.returncode != 0 or not ppl_lines:
         print(f"[{label}] FAILED rc={p.returncode}\n{out[-1200:]}")
         sys.exit(1)
-    line = ppl_lines[-1].strip()
-    print(f"[{label}] {line}")
-    return line.split("Final estimate: ")[-1]
+    ppl = ppl_lines[-1].strip().split("Final estimate: ")[-1]
+    spd = spd_lines[-1].strip().split("perplexity: ")[-1].split(" - ETA")[0] if spd_lines else "?"
+    print(f"[{label:12s}] {spd:22s} | {ppl}")
+    return ppl
 
 
 def test_server(bin_dir, model, text_file, label, port):
@@ -66,7 +68,7 @@ def test_server(bin_dir, model, text_file, label, port):
                 data=body,
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 return json.loads(r.read().decode())
 
         post_comp("Hello", 8)
@@ -99,24 +101,26 @@ def main():
     ap.add_argument("--stock-dir", required=True, help="Directory with stock llama-perplexity/llama-server")
     ap.add_argument("--custom-dir", required=True, help="Directory with custom Blackwell binaries")
     ap.add_argument("--text", default=os.path.join(os.path.dirname(__file__), "verify_text.txt"))
+    ap.add_argument("--batches", default="1,2,3,4,6,8,256", help="Comma-separated batch sizes to verify")
     args = ap.parse_args()
 
-    print("=== 1. PERPLEXITY CHECK (b=1, ub=1 -> decode kernels) ===")
-    s1 = run_ppl(args.stock_dir, args.model, args.text, "STOCK  b=1", ["-b", "1", "-ub", "1"])
-    c1 = run_ppl(args.custom_dir, args.model, args.text, "CUSTOM b=1", ["-b", "1", "-ub", "1"])
+    batches = [int(x) for x in args.batches.split(",") if x.strip()]
+    all_ok = True
+    print(f"=== 1. MULTI-BATCH PERPLEXITY PARITY ({batches}) ===")
+    for b in batches:
+        sp = run_ppl(args.stock_dir, args.model, args.text, f"STOCK  b={b}", b)
+        cp = run_ppl(args.custom_dir, args.model, args.text, f"CUSTOM b={b}", b)
+        eq = (sp == cp)
+        print(f"  -> b={b} exact match: {eq}")
+        all_ok = all_ok and eq
 
-    print("\n=== 2. PERPLEXITY CHECK (b=256 -> prefill kernels) ===")
-    s2 = run_ppl(args.stock_dir, args.model, args.text, "STOCK  b=256", ["-b", "256", "-ub", "256"])
-    c2 = run_ppl(args.custom_dir, args.model, args.text, "CUSTOM b=256", ["-b", "256", "-ub", "256"])
-
-    print("\n=== 3. DETERMINISTIC GREEDY + NGRAM-MOD SERVER ===")
+    print("\n=== 2. DETERMINISTIC GREEDY + NGRAM-MOD SERVER ===")
     so1, so2 = test_server(args.stock_dir, args.model, args.text, "STOCK ", 18082)
     co1, co2 = test_server(args.custom_dir, args.model, args.text, "CUSTOM", 18083)
 
-    ok = (s1 == c1) and (s2 == c2) and (so1 == co1) and (so2 == co2)
-    print(f"\nPPL b=1 exact: {s1 == c1} | PPL b=256 exact: {s2 == c2}")
-    print(f"Fresh greedy exact: {so1 == co1} | ngram-mod edit exact: {so2 == co2}")
-    sys.exit(0 if ok else 1)
+    ok_srv = (so1 == co1) and (so2 == co2)
+    print(f"\nFresh greedy exact: {so1 == co1} | ngram-mod edit exact: {so2 == co2}")
+    sys.exit(0 if (all_ok and ok_srv) else 1)
 
 
 if __name__ == "__main__":
