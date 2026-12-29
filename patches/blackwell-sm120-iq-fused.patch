@@ -1,5 +1,537 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b..75d96cc 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -432,7 +432,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
+ // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
+ // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
+ // dequantize_KV writes ne values per call.
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
+           typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+ struct flash_attn_load_tile_dequant {
+     static __device__ __forceinline__ void load(
+@@ -442,6 +442,8 @@ struct flash_attn_load_tile_dequant {
+         constexpr int cpy_ne = cpy_nb / 4;
+         constexpr int cpy_nv = std::is_same_v<T_dst, half2> ? 2*cpy_ne : cpy_ne; // values per copy
+ 
++        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
++        static_assert(!use_swizzle || std::is_same_v<T_dst, half2>, "swizzle requires half2 dst");
+         static_assert(J % 8 == 0, "bad J");
+         static_assert(cpy_nv % ne == 0, "bad ne");
+         GGML_UNUSED(indices);
+@@ -471,11 +473,14 @@ struct flash_attn_load_tile_dequant {
+                     break;
+                 }
+ 
+-                int64_t i_KV = k_VKQ_0 + i;
+-                if constexpr (KV_indirection) {
+-                    if ((!oob_check || i < i_sup) && indices) {
+-                        i_KV = max(indices[k_VKQ_0 + i], 0);
+-                    }
++                int64_t i_KV;
++                if constexpr (use_sparse) {
++                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : 0;
++                    i_KV = index >= 0 ? index : 0;
++                } else if constexpr (KV_indirection) {
++                    i_KV = ((!oob_check || i < i_sup) && indices) ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
++                } else {
++                    i_KV = k_VKQ_0 + i;
+                 }
+ 
+ #pragma unroll
+@@ -483,13 +488,19 @@ struct flash_attn_load_tile_dequant {
+                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+ 
+                     __align__(16) T_dst tmp[cpy_ne] = {};
+-                    if (!oob_check || i < i_sup) {
++                    if (use_sparse || !oob_check || i < i_sup) {
+ #pragma unroll
+                         for (int l = 0; l < cpy_nv; l += ne) {
+                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
+                         }
+                     }
+-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
++                    T_dst * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
++                    } else {
++                        dst = tile_KV + i*stride_tile + k*cpy_ne;
++                    }
++                    ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
+                 }
+             }
+         };
+@@ -497,21 +508,103 @@ struct flash_attn_load_tile_dequant {
+     }
+ };
+ 
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
++// Native FP8 E4M3 (packed as uint16_t = 2x fp8_e4m3) -> half2 tile loader with hardware CVT on sm_89+/sm_120a.
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, uint16_t, half2> {
++    static __device__ __forceinline__ void load(
++            const uint16_t * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
++            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        constexpr int cpy_nb = 16; // 16 bytes written to shared memory (4x half2 = 8 values)
++        constexpr int cpy_ne = cpy_nb / 4; // 4 half2 = 4 uint16_t (8 bytes loaded from global memory)
+ 
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
++        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
++        static_assert(J % 8 == 0, "bad J");
++        static_assert((J/2) % cpy_ne == 0, "bad J");
++        GGML_UNUSED(indices);
++
++        const int chunks_per_row = D2 / cpy_ne;
++
++        auto load_step = [&] __device__ (const int n) {
++            const int stride_k = warp_size >> n;
++            if (stride_k == 0) {
++                return;
++            }
++
++            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
++            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
++            const int stride_i = warp_size / stride_k;
++
++            if (k0_start == k0_stop) {
++                return;
++            }
++
++#pragma unroll
++            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
++                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
++
++                if (i0 + nwarps*stride_i > I && i >= I) {
++                    break;
++                }
++
++                int64_t i_KV;
++                if constexpr (use_sparse) {
++                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : 0;
++                    i_KV = index >= 0 ? index : 0;
++                } else if constexpr (KV_indirection) {
++                    i_KV = ((!oob_check || i < i_sup) && indices) ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
++                } else {
++                    i_KV = k_VKQ_0 + i;
++                }
++
++#pragma unroll
++                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
++                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
++
++                    __align__(16) half2 tmp[cpy_ne] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
++                    if (use_sparse || !oob_check || i < i_sup) {
++                        __align__(8) uint16_t raw[cpy_ne];
++                        ggml_cuda_memcpy_1<8>(raw, KV + i_KV*stride_KV + k*cpy_ne);
++#pragma unroll
++                        for (int l = 0; l < cpy_ne; ++l) {
++#if defined(FP8_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++                            tmp[l] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(raw[l], __NV_E4M3));
++#else
++                            tmp[l] = make_half2(
++                                ggml_cuda_f8_e4m3_to_fp32(raw[l] & 0xFF),
++                                ggml_cuda_f8_e4m3_to_fp32(raw[l] >> 8));
++#endif
++                        }
++                    }
++
++                    half2 * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
++                    } else {
++                        dst = tile_KV + i*stride_tile + k*cpy_ne;
++                    }
++                    ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
++                }
++            }
++        };
++        ggml_cuda_unroll<7>{}(load_step);
++    }
++};
++
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, half2> :
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
++
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> :
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, false, KV_indirection, false, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, false, KV_indirection, false, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+ static __device__ __forceinline__ void flash_attn_load_tile(
+@@ -535,6 +628,8 @@ template <ggml_type type>
+ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
+     if constexpr (type == GGML_TYPE_F16) {
+         return half2{};
++    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
++        return uint16_t{};
+     } else if constexpr (type == GGML_TYPE_Q4_0) {
+         return block_q4_0{};
+     } else if constexpr (type == GGML_TYPE_Q8_0) {
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 8549761..d70bc6c 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -622,15 +622,25 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
+ #endif // defined(TURING_MMA_AVAILABLE)
+ 
++    constexpr bool is_K_f16   = std::is_same_v<T_K, half2>;
++    constexpr bool is_V_f16   = std::is_same_v<T_V, half2>;
++    constexpr bool is_K_quant = !std::is_same_v<T_K, half2> && !std::is_same_v<T_K, uint16_t>;
++    constexpr bool is_V_quant = !std::is_same_v<T_V, half2> && !std::is_same_v<T_V, uint16_t>;
++
+     if constexpr (nstages > 1) {
+         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
+         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
+         static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi stage loading");
+-        constexpr bool use_cp_async = true;
++        constexpr bool use_cp_async_V = is_V_f16;
+         cp_async_wait_all();
+         __syncthreads();
+-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+-            (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
++        if constexpr (is_V_quant) {
++            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async_V, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
++                (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, 0);
++        } else {
++            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async_V, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
++                (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
++        }
+     } else {
+         // the sparse mask values are gathered per element, always load them synchronously
+         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
+@@ -648,10 +658,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+ 
+         if constexpr (nstages <= 1) {
+             const int k0_diff = (k0_stop < DKQ/2 ? k0_stop : DKQ/2) - k0_start; // Only load the real head size from global memory.
+-            constexpr bool use_cp_async = nstages == 1;
+-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+-                (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+-            if (use_cp_async) {
++            constexpr bool use_cp_async_K = (nstages == 1) && is_K_f16;
++            if constexpr (is_K_quant) {
++                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                    (K_h2, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices, 2*k0_start);
++            } else {
++                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                    (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
++            }
++            if (nstages == 1) {
+                 cp_async_wait_all();
+             }
+             __syncthreads();
+@@ -994,6 +1009,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
+         // Preload K tile for next iteration:
+         constexpr bool use_cp_async = true;
++        constexpr bool use_cp_async_K = is_K_f16;
+         cp_async_wait_all();
+         __syncthreads();
+         if (!last_iter) {
+@@ -1004,8 +1020,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             if constexpr (bias_indexed) {
+                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
+             }
+-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+-                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
++            if constexpr (is_K_quant) {
++                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                    (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices, 0);
++            } else {
++                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                    (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
++            }
+         }
+     }
+ 
+@@ -1020,10 +1041,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             // An explicit DVp == DV short-circuit is needed here because the compiler may decide not to unroll the loop if the body is too large:
+             const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start; // Only load the real head size from global memory.
+             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
+-                constexpr bool use_cp_async = nstages == 1;
+-                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+-                if (use_cp_async) {
++                constexpr bool use_cp_async_V = (nstages == 1) && is_V_f16;
++                if constexpr (is_V_quant) {
++                    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async_V, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
++                        (V_h2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, i0_start);
++                } else {
++                    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async_V, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
++                        (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
++                }
++                if (use_cp_async_V) {
+                     cp_async_wait_all();
+                 }
+                 __syncthreads();
+@@ -1426,6 +1452,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+         static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi-stage pipeline");
+         constexpr bool use_cp_async = true;
++        constexpr bool use_cp_async_K = std::is_same_v<T_K, half2>;
++        constexpr bool is_K_quant = !std::is_same_v<T_K, half2> && !std::is_same_v<T_K, uint16_t>;
+         constexpr bool oob_check    = false;
+         constexpr int  k_VKQ_sup    = nbatch_fa;
+         // FIXME this is causing performance regressions on AMD/V100.
+@@ -1441,8 +1469,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         if constexpr (bias_indexed) {
+             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
+         }
+-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+-            (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
++        if constexpr (is_K_quant) {
++            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices, 0);
++        } else {
++            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async_K, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
++                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
++        }
+     }
+ 
+     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
+@@ -2280,14 +2313,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
+     }
+ 
+     const bool async_kv_preload = nstages == 2 && !use_sparse;
++    const bool need_f16_K = (type_K == GGML_TYPE_F16);
++    const bool need_f16_V = (type_V == GGML_TYPE_F16);
+     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
++        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, need_f16_K, need_f16_V, true, use_sparse, warp_size_host, async_kv_preload);
+ }
+ 
+ template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
+ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     // the indexed bias variants exist for the head sizes the tile and vec kernels support with a bias
+-    if constexpr (DKQ == 64 || DKQ == 128) {
++    if constexpr ((DKQ == 64 || DKQ == 128) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+             ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, true>(ctx, dst);
+             return;
+@@ -2390,3 +2425,29 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512,  8,  4, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(576, 512, 16,  4, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(576, 512,  1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(576, 512,  2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
++
++// Native in-tile dequantization MMA FlashAttention (DKQ=128, DV=128) for FP8 / Q8_0 / Q4_0 KV cache (v4.0):
++#define DECL_FATTN_MMA_QUANT_D128(type_K, type_V)                           \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  8,  1, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 16,  1, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 32,  1, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 64,  1, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  4,  2, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  8,  2, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 16,  2, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 32,  2, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  2,  4, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  4,  4, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  8,  4, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128, 16,  4, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  1,  8, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  2,  8, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  4,  8, type_K, type_V);       \
++    extern DECL_FATTN_MMA_F16_CASE(128, 128,  8,  8, type_K, type_V);
++
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3)
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0)
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_Q8_0,    GGML_TYPE_Q4_0)
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_Q4_0,    GGML_TYPE_Q4_0)
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_F16,     GGML_TYPE_F8_E4M3)
++DECL_FATTN_MMA_QUANT_D128(GGML_TYPE_F16,     GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-mma-quant-fp8.cu b/ggml/src/ggml-cuda/fattn-mma-quant-fp8.cu
+new file mode 100644
+index 0000000..7ef5d93
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-mma-quant-fp8.cu
+@@ -0,0 +1,23 @@
++#include "fattn-mma-f16.cuh"
++
++#define INST_FATTN_MMA_QUANT_D128(type_K, type_V)                   \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 64,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  1,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  8, type_K, type_V);
++
++// Native FP8 E4M3 in-tile hardware CVT MMA FlashAttention:
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3)
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_F16,     GGML_TYPE_F8_E4M3)
+diff --git a/ggml/src/ggml-cuda/fattn-mma-quant-q4.cu b/ggml/src/ggml-cuda/fattn-mma-quant-q4.cu
+new file mode 100644
+index 0000000..2e8b78a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-mma-quant-q4.cu
+@@ -0,0 +1,23 @@
++#include "fattn-mma-f16.cuh"
++
++#define INST_FATTN_MMA_QUANT_D128(type_K, type_V)                   \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 64,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  1,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  8, type_K, type_V);
++
++// Native Q4_0 and asymmetric F16/Q4_0 in-tile dequant MMA FlashAttention:
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_F16,  GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-mma-quant-q8.cu b/ggml/src/ggml-cuda/fattn-mma-quant-q8.cu
+new file mode 100644
+index 0000000..f168d6d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-mma-quant-q8.cu
+@@ -0,0 +1,23 @@
++#include "fattn-mma-f16.cuh"
++
++#define INST_FATTN_MMA_QUANT_D128(type_K, type_V)                   \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 64,  1, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 32,  2, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128, 16,  4, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  1,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  2,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  4,  8, type_K, type_V);      \
++    DECL_FATTN_MMA_F16_CASE(128, 128,  8,  8, type_K, type_V);
++
++// Native Q8_0 (and asymmetric Q8_0/Q4_0) in-tile dequant MMA FlashAttention:
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
++INST_FATTN_MMA_QUANT_D128(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 55f66c4..cd977a4 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -774,6 +774,23 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+     }
+ }
+ 
++static bool ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(const ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    if (Q->ne[0] != 128 || V->ne[0] != 128 || ggml_flash_attn_ext_bias_is_indexed(dst)) {
++        return false;
++    }
++    const ggml_type tk = K->type;
++    const ggml_type tv = V->type;
++    return (tk == GGML_TYPE_F8_E4M3 && tv == GGML_TYPE_F8_E4M3) ||
++           (tk == GGML_TYPE_Q8_0    && tv == GGML_TYPE_Q8_0)    ||
++           (tk == GGML_TYPE_Q8_0    && tv == GGML_TYPE_Q4_0)    ||
++           (tk == GGML_TYPE_Q4_0    && tv == GGML_TYPE_Q4_0)    ||
++           (tk == GGML_TYPE_F16     && tv == GGML_TYPE_F8_E4M3) ||
++           (tk == GGML_TYPE_F16     && tv == GGML_TYPE_Q4_0);
++}
++
+ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+@@ -785,6 +802,33 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+         }
+     }
+ 
++    if (ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(dst)) {
++        if (K->type == GGML_TYPE_F8_E4M3 && V->type == GGML_TYPE_F8_E4M3) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3>(ctx, dst);
++            return;
++        }
++        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++            return;
++        }
++        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
++            return;
++        }
++        if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
++            return;
++        }
++        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F8_E4M3) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_F16, GGML_TYPE_F8_E4M3>(ctx, dst);
++            return;
++        }
++        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q4_0) {
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_F16, GGML_TYPE_Q4_0>(ctx, dst);
++            return;
++        }
++    }
++
+     // Fallback: convert K and V to F16.
+     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+ }
+@@ -1106,6 +1150,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                 (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
++            const bool native_quant_mma = ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(dst);
++            if (native_quant_mma && gqa_opt_applies && gqa_ratio > 4 && (K->ne[1] >= 4096 || Q->ne[1] >= 2)) {
++                return BEST_FATTN_KERNEL_MMA_F16;
++            }
+             if (!quantized) {
+                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
+@@ -1228,10 +1276,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
+             need_f16_V = need_f16_K;
+             break;
+-        case BEST_FATTN_KERNEL_MMA_F16:
+-            need_f16_K = true;
+-            need_f16_V = true;
+-            break;
++        case BEST_FATTN_KERNEL_MMA_F16: {
++            const bool native_quant = ggml_cuda_flash_attn_ext_mma_f16_has_native_quant(dst);
++            need_f16_K = !native_quant;
++            need_f16_V = !native_quant;
++        } break;
+         case BEST_FATTN_KERNEL_VEC: {
+             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 5d131a06c..ac68e8086 100644
+index 5d131a0..ac68e80 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -1,6 +1,7 @@
@@ -211,7 +743,7 @@ index 5d131a06c..ac68e8086 100644
      }
 diff --git a/ggml/src/ggml-cuda/mmvq-mixed.cu b/ggml/src/ggml-cuda/mmvq-mixed.cu
 new file mode 100644
-index 000000000..35d74a5d8
+index 0000000..35d74a5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-mixed.cu
 @@ -0,0 +1,677 @@
@@ -894,7 +1426,7 @@ index 000000000..35d74a5d8
 +#endif
 diff --git a/ggml/src/ggml-cuda/mmvq-mixed.cuh b/ggml/src/ggml-cuda/mmvq-mixed.cuh
 new file mode 100644
-index 000000000..3aa7af570
+index 0000000..3aa7af5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-mixed.cuh
 @@ -0,0 +1,60 @@
@@ -959,7 +1491,7 @@ index 000000000..3aa7af570
 +        int stride_col_y,
 +        cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c40c7e36..0fd556f7d 100644
+index 1c40c7e..0fd556f 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,6 +5,7 @@
@@ -1251,7 +1783,7 @@ index 1c40c7e36..0fd556f7d 100644
          if (done[i]) {
              continue;
 diff --git a/ggml/src/ggml-cuda/quantize-unpack.cuh b/ggml/src/ggml-cuda/quantize-unpack.cuh
-index b71851b43..53bd54a70 100644
+index b71851b..53bd54a 100644
 --- a/ggml/src/ggml-cuda/quantize-unpack.cuh
 +++ b/ggml/src/ggml-cuda/quantize-unpack.cuh
 @@ -103,6 +103,42 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -1298,7 +1830,7 @@ index b71851b43..53bd54a70 100644
  #if defined(GGML_USE_HIP)
      return ggml_hip_perm(dhi, dlo, 0x07030501);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index e6c6e1ebc..ebee66991 100644
+index e6c6e1e..ebee669 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,5 +1,6 @@
@@ -1373,7 +1905,7 @@ index e6c6e1ebc..ebee66991 100644
                               (float *) mul_node->data, k, nc,
                               unary_stride / sizeof(float), other_stride / sizeof(float), stream);
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d676288e2..b65287de7 100644
+index d676288..b65287d 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -310,12 +310,9 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
@@ -2046,3 +2578,30 @@ index d676288e2..b65287de7 100644
 +    }
 +}
 +
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..680c40b 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -97,10 +97,21 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             v_trans, offload, unified, size_base, n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+ 
++    // Optional hybrid precision: keep compact sliding-window layers in lossless F16 when LLAMA_KV_SWA_F16=1
++    // (eliminates quantization noise & Hadamard rotation overhead across SWA layers for minimal VRAM).
++    const char * env_swa_f16 = getenv("LLAMA_KV_SWA_F16");
++    const bool swa_f16 = !swa_full && env_swa_f16 != nullptr && atoi(env_swa_f16) != 0;
++    const ggml_type type_k_swa = swa_f16 ? GGML_TYPE_F16 : type_k;
++    const ggml_type type_v_swa = swa_f16 ? GGML_TYPE_F16 : type_v;
++    if (swa_f16) {
++        LLAMA_LOG_INFO("%s: hybrid SWA-F16 active: SWA KV cache upgraded to F16/F16 (base remains %s/%s)\n",
++                __func__, ggml_type_name(type_k), ggml_type_name(type_v));
++    }
++
+     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, type_k_swa, type_v_swa,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+ }
