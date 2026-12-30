@@ -1,11 +1,11 @@
 @echo off
 setlocal
-REM RTX 5070 Ti 16 GB optimal v4.0 launcher for Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
-REM - Hybrid SWA-F16 KV Cache (LLAMA_KV_SWA_F16=1): 39 sliding-window layers in lossless F16,
-REM   13 global layers in Hadamard-rotated Q8_0 (or Q4_0 for 256K context)
-REM - Blackwell sm_120a Native In-Tile Dequant Tensor Core MMA FlashAttention (0 temp F16 VRAM)
-REM - DFlash-2 block-diffusion speculative decoding (--spec-type draft-dflash, n_max=15, p_min=0.50)
-REM   with automatic fallback to zero-VRAM ngram-mod if the draft model is not found.
+REM RTX 5070 Ti 16 GB optimal v5.0 launcher for Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
+REM - Blackwell sm_120a INT8 Tensor Core mmq-few (IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S, b=5..24)
+REM - Multi-Shape CUDA Graph Cache (32 shape slots, zero DFlash-2 warmup-reset thrashing)
+REM - Hybrid SWA-F16 KV Cache (LLAMA_KV_SWA_F16=1): 39 SWA layers in lossless F16, 13 global in Q8_0 (or Q4_0 for 256K)
+REM - Blackwell Native In-Tile Dequant Tensor Core MMA FlashAttention (0 temp F16 VRAM)
+REM - Cascade Speculative Decoding: zero-VRAM CPU ngram-mod (up to 48 tokens/step on edits) -> GPU DFlash-2 (p_min=0.50)
 
 set "BIN_DIR=%~1"
 set "MODEL=%~2"
@@ -17,7 +17,7 @@ if "%DRAFT%"=="" set "DRAFT=%CD%\models\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
 set LLAMA_KV_SWA_F16=1
 
 if exist "%DRAFT%" (
-  echo [start-muse-5070ti] Launching v4.0 ^(Q8_0 Global + F16 SWA + Native MMA + DFlash-2 p_min=0.50, 128K -np 2^)...
+  echo [start-muse-5070ti] Launching v5.0 ^(Tensor Core mmq-few + Multi-Shape CUDA Graph + Q8_0/SWA-F16 + Cascade ngram-mod/DFlash-2, 128K -np 2^)...
   "%BIN_DIR%\llama-server.exe" ^
     -m "%MODEL%" ^
     --alias "Muse-Glimmer-1.5-30B" ^
@@ -34,16 +34,19 @@ if exist "%DRAFT%" (
     -ngld 99 ^
     -ctkd f16 ^
     -ctvd f16 ^
-    --spec-type draft-dflash ^
+    --spec-type ngram-mod,draft-dflash2 ^
     --spec-draft-n-max 15 ^
     --spec-draft-p-min 0.50 ^
+    --spec-ngram-mod-n-match 16 ^
+    --spec-ngram-mod-n-min 10 ^
+    --spec-ngram-mod-n-max 48 ^
     --fit on --fit-target 1024 ^
     --jinja ^
     --temp 1.0 ^
     --top-p 0.95 ^
     --top-k 64
 ) else (
-  echo [start-muse-5070ti] Draft model not found; launching v4.0 with zero-VRAM ngram-mod...
+  echo [start-muse-5070ti] Draft model not found; launching v5.0 with zero-VRAM ngram-mod...
   "%BIN_DIR%\llama-server.exe" ^
     -m "%MODEL%" ^
     --alias "Muse-Glimmer-1.5-30B" ^
