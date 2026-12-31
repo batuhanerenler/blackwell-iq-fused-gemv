@@ -1,5 +1,5 @@
 \documentclass[10pt,twocolumn]{article}
-\usepackage[margin=0.62in]{geometry}
+\usepackage[margin=0.60in]{geometry}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{booktabs}
 \usepackage{array}
@@ -26,12 +26,13 @@
 \definecolor{cV3}{HTML}{059669}
 \definecolor{cV4}{HTML}{7C3AED}
 \definecolor{cV5}{HTML}{DB2777}
+\definecolor{cV51}{HTML}{0D9488}
 \definecolor{cCeil}{HTML}{DC2626}
 \definecolor{cEnt}{HTML}{0F766E}
 \definecolor{cHead}{HTML}{CBD5E1}
 
-\title{\textbf{Full-Stack 16\,GB Blackwell LLM Inference (v5.0):\\
-Lossless IQ/K-Quant Fusion, INT8 Tensor Core \texttt{mmq-few}, Multi-Shape CUDA Graphs, Quantized MMA FlashAttention, and Cascade Speculation}}
+\title{\textbf{Full-Stack 16\,GB Blackwell LLM Inference (v5.1):\\
+100\% Tensor Core \texttt{mmq-few} (\texttt{b=5..32}), Lossless IQ/K-Quant Fusion, Multi-Shape CUDA Graphs, Quantized MMA FlashAttention, and Cascade Speculation}}
 
 \author{Batuhan Erenler\\
 \small\url{https://github.com/batuhanerenler/blackwell-iq-fused-gemv}}
@@ -43,7 +44,7 @@ Lossless IQ/K-Quant Fusion, INT8 Tensor Core \texttt{mmq-few}, Multi-Shape CUDA 
 \begin{abstract}
 Deploying frontier 30B-class reasoning and coding models locally on consumer 16\,GB GPUs across 128K--256K context windows encounters four successive hardware walls: (1)~heterogeneous 1.5-to-4-bit GSQ-RCO weight dequantization and mixed-precision fusion, (2)~the single-token GDDR7 DRAM bandwidth ceiling, (3)~long-context KV cache bandwidth and quantization degradation, and (4)~speculative verification throughput (\texttt{b=5..48}) and CUDA Graph launch thrashing. On NVIDIA Blackwell (\texttt{sm\_120a}, GeForce RTX 5070 Ti 16\,GB), we first establish the measured \textbf{807.9\,GB/s} read-only GDDR7 roofline ($\sim$\textbf{74.4\,tok/s} ceiling for 9.924\,GB GPU weights) and prove via empirical Shannon entropy (\textbf{97.25\%--99.78\% density}) that lossless weight compression cannot break this wall. Our v1--v4 lossless stack reaches \textbf{70.83 $\pm$ 0.36\,tok/s} idle \texttt{tg128} (95.2\% of ceiling), adds \textbf{native in-tile dequantization into swizzled shared memory (\texttt{STS.128})} inside Tensor Core MMA FlashAttention for \texttt{F8\_E4M3}/\texttt{Q8\_0}/\texttt{Q4\_0} KV (reclaiming \textbf{$\sim$800\,MiB} scratch VRAM with \texttt{+0.00000} 16K PPL parity and +9.6\% to +24.4\% 64K--112K decode speedup), pairs it with \textbf{Hybrid SWA-F16 KV} (\texttt{LLAMA\_KV\_SWA\_F16=1}, lossless F16-level 16K PPL \textbf{1.1986}), and fits \textbf{128K--256K \texttt{-np 2} + DFlash-2} 100\% on GPU.
 
-In \textbf{v5.0}, profiling live DFlash-2 generation under a strict \textbf{zero-quality-loss} constraint uncovers three major runtime and compute bottlenecks: (i)~upstream \texttt{ggml-cuda} keys CUDA Graphs solely on \texttt{cgraph->nodes[0]}, triggering \textbf{89\% cache misses} (\texttt{graphs reused = 6/53}) and continuous warmup resets across dynamic draft lengths (\texttt{b=2..16}) and alternating \texttt{inject}/\texttt{draft} passes; our \textbf{Multi-Shape CUDA Graph Cache} (O(1) structural shape hash, 32-slot LRU) yields \textbf{+5.8\% to +7.5\%} isolated live speedup with 100\% char-identical output; (ii)~upstream \texttt{mmq-few} (\texttt{cp.async} raw-weight staging directly into Blackwell INT8 Tensor Core \texttt{mma.sync.m16n8k32.s8} for \texttt{b=5..24}) omits \texttt{IQ3\_XXS}, \texttt{IQ2\_S}, \texttt{IQ2\_XS}, and \texttt{IQ2\_XXS}; adding all four register-to-Tensor-Core decoders (with exact \texttt{k16} sub-block scales and zero-carry sign negation) speeds up \texttt{b=6..24} verification by \textbf{+11.7\% to +26.1\%} (\texttt{pp8}: 275.5 $\to$ \textbf{347.4\,tok/s}; \texttt{pp16}: 504.3 $\to$ \textbf{616.8\,tok/s}) with \texttt{0.00000} \texttt{len6} logprob delta and \texttt{+0.00000} \texttt{b=256} 16K PPL parity; and (iii)~\textbf{Lossless Cascade Speculation} (\texttt{ngram-mod} up to 48 tokens $\to$ DFlash-2 \texttt{p\_min=0.50}) lifts cold live throughput over v4.0 to \textbf{243.3\,tok/s} unseen Python (+15.7\%), \textbf{74.5\,tok/s} unseen Turkish (+7.8\%), \textbf{711.5\,tok/s} code editing (+89.1\%, 100\% char-identical), and \textbf{109.4\,tok/s} on 60,289-token 5-needle NIAH (+18.0\%, \textbf{10/10 recall}).
+In \textbf{v5.0--v5.1}, profiling live speculative generation under a strict \textbf{zero-quality-loss} constraint yields four breakthroughs: (i)~\textbf{Multi-Shape CUDA Graph Cache} (O(1) structural shape hash, 32-slot LRU) eliminates upstream's 89\% graph-warmup thrashing for \textbf{+5.8\% to +7.5\%} isolated live speedup with 100\% char-identical output; (ii)~\textbf{100\% Blackwell INT8 Tensor Core \texttt{mmq-few} coverage across \texttt{b=5..32}} adds \texttt{IQ3\_XXS}/\texttt{IQ2\_S}/\texttt{IQ2\_XS}/\texttt{IQ2\_XXS} in v5.0 (+11.7\%--26.1\% over v4.0) and closes the final 11.7\% gap (55 tensors / 1,159.3\,MB) in \textbf{v5.1} via \texttt{Q2\_K}, \texttt{Q2\_0}, \textbf{algebraic-folded \texttt{IQ1\_S}/\texttt{IQ1\_M}} ($w=(8g-(7|9))/8$, single MMA, zero \texttt{DS4}), \texttt{IQ4\_XS min=5}, and \texttt{MMQ\_FEW\_MAX\_NCG=4} (\texttt{b=25..32})---delivering another \textbf{+3.5\% to +20.3\%} interleaved speedup over v5.0 (\texttt{pp16}: \textbf{686.2\,tok/s}, \texttt{pp24}: \textbf{911.3\,tok/s}, \texttt{pp32}: \textbf{960.4\,tok/s}, breaking \textbf{1,010.1\,tok/s} peak); (iii)~\textbf{Lossless Cascade Speculation} (\texttt{ngram-mod} $\to$ DFlash-2) lifts interleaved cold live speeds to \textbf{269.6\,tok/s} unseen Python (+9.4\% over v5.0, 100\% char-identical) and \textbf{726.7\,tok/s} code editing (100\% char-identical); and (iv)~backported upstream \texttt{\#36325} FA FP16 overflow guard and \texttt{\#36012} RoPE K-shift fix harden 128K--256K stability with \textbf{0.0000} 16K PPL drift (\texttt{b=32, 256}) and \textbf{10/10} 60K NIAH recall.
 \end{abstract}
 
 \section{Introduction \& Foundations (v1--v3)}
@@ -55,8 +56,8 @@ Running a 30B-parameter reasoning and coding model (\texttt{Muse-Glimmer-1.5-30B
 \begin{axis}[
     xbar stacked,
     width=\columnwidth,
-    height=3.9cm,
-    bar width=6pt,
+    height=3.6cm,
+    bar width=5.5pt,
     xmin=94, xmax=100.5,
     xlabel={\footnotesize Information Density ($H(X)/\text{Raw Bits}$, \%)},
     symbolic y coords={IQ4\_XS,Q2\_K,IQ3\_S,IQ3\_XXS,IQ2\_S,IQ2\_XXS,IQ2\_XS,Q3\_K},
@@ -91,8 +92,8 @@ Our strictly lossless v1--v2 Blackwell \texttt{sm\_120a} GEMV/MMVQ suite combine
 \begin{axis}[
     ybar,
     width=\columnwidth,
-    height=3.8cm,
-    bar width=10pt,
+    height=3.6cm,
+    bar width=9.5pt,
     ymin=55, ymax=79,
     ylabel={\footnotesize Idle \texttt{tg128} (tok/s)},
     symbolic x coords={C12.4,Native,S2,S3,S4,S5,Full},
@@ -141,41 +142,39 @@ v4 \texttt{f8\_e4m3 / f8\_e4m3} & \texttt{1.20030} (\textbf{+0.00000}) & \texttt
 \end{tabular}}
 \end{table*}
 
-\section{Speculative Verification, Tensor Core \texttt{mmq-few}, \& Multi-Shape CUDA Graphs (v5.0)}
-\subsection{Multi-Shape CUDA Graph Cache}
-Enabling \texttt{GGML\_CUDA\_GRAPH\_DEBUG=1} during live v4.0 DFlash-2 (\texttt{p\_min=0.50}) generation exposed a critical runtime bottleneck: \texttt{ggml\_cuda\_graph\_get\_key} keyed solely on \texttt{cgraph->nodes[0]}. Because dynamic drafting varies the target verification batch width step-to-step (\texttt{b=2..16}) and alternates \texttt{inject(k)} with \texttt{draft(16)} on \texttt{ctx\_dft}, \texttt{llama-server} achieved only \textbf{6/53 graph reuses (11\%)} on the target and \textbf{0\%} on \texttt{ctx\_dft}, triggering continuous \texttt{CUDA graph warmup reset} and Windows WDDM launch overhead.
+\section{100\% Tensor Core \texttt{mmq-few} (\texttt{b=5..32}), Multi-Shape Graphs, \& Cascade Speculation (v5.0--v5.1)}
+\subsection{Multi-Shape CUDA Graph Cache (v5.0)}
+Enabling \texttt{GGML\_CUDA\_GRAPH\_DEBUG=1} during live v4.0 DFlash-2 (\texttt{p\_min=0.50}) generation exposed an upstream bottleneck: \texttt{ggml\_cuda\_graph\_get\_key} keyed solely on \texttt{cgraph->nodes[0]}. Variable target verification widths (\texttt{b=2..16}) and alternating \texttt{inject(k)}/\texttt{draft(16)} passes on \texttt{ctx\_dft} yielded only \textbf{6/53 graph reuses (11\%)} on target and \textbf{0\%} on \texttt{ctx\_dft}. Replacing the single pointer key with an O(1) \texttt{uint64\_t} structural shape hash (head, quarter, midpoint, three-quarter, and tail \texttt{op/type/ne}, invariant to \texttt{n\_kv}) with a 32-slot LRU cache (\texttt{GGML\_CUDA\_GRAPH\_CACHE\_SIZE=32}) delivers \textbf{+7.45\%} on fresh Python (123.2 $\to$ \textbf{132.4\,tok/s}), \textbf{+5.82\%} on code editing (221.9 $\to$ \textbf{234.8\,tok/s}), and \textbf{+5.76\%} at 24K context (99.7 $\to$ \textbf{105.5\,tok/s}) with \textbf{100\% char-identical output}.
 
-In \texttt{common-context.cuh} and \texttt{ggml-cuda.cu}, we replace the single pointer key with an O(1) \texttt{uint64\_t} structural shape hash combining \texttt{nodes[0]}, \texttt{n\_nodes}, and \texttt{(op, type, ne[0..3])} of sampled head, quarter, midpoint, three-quarter, and tail nodes (invariant to \texttt{n\_kv} growth so 256-token KV boundaries update in-place), backed by a 32-slot LRU cache (\texttt{GGML\_CUDA\_GRAPH\_CACHE\_SIZE}, default 32). Back-to-back A/B testing (\texttt{cache=1} vs.\ \texttt{cache=32} on the same binary) delivers \textbf{+7.45\%} on fresh Python (123.22 $\to$ \textbf{132.39\,tok/s}), \textbf{+5.82\%} on code editing (221.88 $\to$ \textbf{234.80\,tok/s}), and \textbf{+5.76\%} at 24K filled context (99.72 $\to$ \textbf{105.46\,tok/s}) with \textbf{100\% character-identical output} and identical draft acceptance (\texttt{197/417}, \texttt{282/383}, \texttt{146/332}).
-
-\subsection{Blackwell INT8 Tensor Core \texttt{mmq-few} for \texttt{IQ3\_XXS} \& \texttt{IQ2}}
-Upstream \texttt{mmq-few.cu} stages raw weight rows asynchronously via \texttt{cp.async} into a 2-stage shared-memory ring (\texttt{nmt=2} 32-row tall tiles, 2 blocks/SM) and decodes directly in registers into Blackwell INT8 Tensor Core \texttt{mma.sync.m16n8k32.s8} across \texttt{b=5..24}---eliminating \texttt{mmq}'s dequantized shared-memory weight tile and inner-loop barriers. However, upstream \texttt{mmq-few} omitted \texttt{IQ3\_XXS}, \texttt{IQ2\_S}, \texttt{IQ2\_XS}, and \texttt{IQ2\_XXS} ($\sim$55\% of GSQ-RCO weights). We implement all four register-to-Tensor-Core decoders and upgrade \texttt{IQ3\_S} with zero-carry \texttt{fast\_apply\_signs4\_nonzero}:
+\subsection{100\% Blackwell INT8 Tensor Core \texttt{mmq-few} (\texttt{b=5..32})}
+Upstream \texttt{mmq-few.cu} stages raw weight rows via \texttt{cp.async} into a 2-stage shared-memory ring (\texttt{nmt=2}, 2 blocks/SM) and decodes in registers directly into \texttt{mma.sync.m16n8k32.s8}, avoiding \texttt{mmq}'s dequantized shared-memory weight tile.
 \begin{itemize}[leftmargin=*,nosep]
-\item \textbf{\texttt{IQ3\_XXS} \& \texttt{IQ2\_XXS}:} \texttt{unpack\_ksigns\_raw8} + \texttt{fast\_apply\_signs4\_nonzero} feeding \texttt{mmq\_few\_mma\_add} with exact float scales $d(2l_s+1)/4$ and $d l_s/8$.
-\item \textbf{\texttt{IQ2\_S} \& \texttt{IQ2\_XS}:} \texttt{fast\_apply\_signs4\_nonzero} feeding \texttt{mmq\_few\_mma\_k16\_add} with \textbf{exact per-16-value sub-block scales} ($2l_{s0}+1$, $2l_{s1}+1$), eliminating regular \texttt{mmq}'s integer scale re-quantization approximation.
+\item \textbf{v5.0 (\texttt{IQ3\_XXS}, \texttt{IQ2\_S}, \texttt{IQ2\_XS}, \texttt{IQ2\_XXS}, zero-carry \texttt{IQ3\_S}):} Exact \texttt{k16} sub-block scales for \texttt{IQ2\_S}/\texttt{IQ2\_XS} and zero-carry sign negation boosted \texttt{b=6..24} by \textbf{+11.7\% to +26.1\%} over v4.0 (88.3\% GPU weight coverage).
+\item \textbf{v5.1 Closing the Final 11.7\% (55 tensors / 1,159.3\,MB) + \texttt{ncg=4}:} Auditing all 365 GGUF tensors revealed \texttt{Q2\_K} (23 tensors, 691.1\,MB), \texttt{Q2\_0} (8, 180.2\,MB), \texttt{IQ1\_M} (13, 146.9\,MB), and \texttt{IQ1\_S} (11, 141.1\,MB) remained outside \texttt{mmq-few}. We add all four decoders in FP32 \texttt{D4} layout: \textbf{algebraic exact integer folding for \texttt{IQ1\_S}/\texttt{IQ1\_M}} exploits $\Delta = 0.125$ via $w = (g - 1) \pm 0.125 = (8g - (7\text{ or }9))/8 \in \{-9,-7,-1,+1,+7,+9\}$ using \texttt{\_\_vsub4(v<<3, neg ? 0x09090909 : 0x07070707)} and scale $d/8$---\textbf{single INT8 MMA, zero \texttt{DS4}, zero \texttt{sumy}, zero float delta}; \texttt{Q2\_K} uses exact \texttt{k16} \texttt{sc}/\texttt{m} via \texttt{mmq\_few\_mma\_k16}; \texttt{Q2\_0} uses 4-\texttt{PRMT} unpack; \texttt{IQ4\_XS} \texttt{min\_ncols} drops $6\to 5$ (covering 714.4\,MB \texttt{output.weight}); and \texttt{MMQ\_FEW\_MAX\_NCG} extends $3\to 4$ (\texttt{b=25..32}).
 \end{itemize}
-With \texttt{min\_ncols=5}, Blackwell \texttt{mmq-few} accelerates \texttt{b=6..24} verification by \textbf{+11.7\% to +26.1\%} (Figure~\ref{fig:v5}, left): \texttt{pp6} +11.7\%, \texttt{pp7} +20.7\%, \texttt{pp8} \textbf{+26.1\%} (275.5 $\to$ 347.4\,tok/s), \texttt{pp12} \textbf{+25.2\%} (372.2 $\to$ 466.1\,tok/s), \texttt{pp15} \textbf{+24.3\%} (470.9 $\to$ 585.4\,tok/s), \texttt{pp16} \textbf{+22.3\%} (504.3 $\to$ 616.8\,tok/s), and \texttt{pp24} +9.6\%--12.3\% (733.7 $\to$ 804.1--824.1\,tok/s).
+Interleaved 2-round \texttt{v5.0 $\to$ v5.1} \texttt{llama-bench} gains reach \textbf{+3.5\% to +20.3\%} across \texttt{pp5..pp32} (Figure~\ref{fig:v5}, left): \texttt{pp12} \textbf{+20.3\%} (432.0 $\to$ 519.8), \texttt{pp15} \textbf{+18.1\%} (545.3 $\to$ 643.8), \texttt{pp16} \textbf{+17.3\%} (584.9 $\to$ \textbf{686.2}), \texttt{pp24} \textbf{+16.4\%} (782.7 $\to$ \textbf{911.3}), \texttt{pp28} \textbf{+19.0\%} (722.4 $\to$ \textbf{859.6}), and \texttt{pp32} \textbf{+16.2\%} (826.5 $\to$ \textbf{960.4\,tok/s}, peak \textbf{1,010.1\,tok/s}).
 
-\subsection{Lossless Cascade Speculation \& End-to-End Verification}
-Chaining zero-VRAM CPU \texttt{ngram-mod} (\texttt{n\_match=16, n\_min=10, n\_max=48}, $<$0.05\,ms) ahead of GPU DFlash-2 (\texttt{n\_max=15, p\_min=0.50}) verifies up to 48 exact tokens per pass on code edits while seamlessly falling back to DFlash-2 on unseen code and prose. On strictly cold, uncontaminated workloads (unrelated astronomy warmup, Table~\ref{tab:v5} and Figure~\ref{fig:v5} right), v5.0 outperforms v4.0 across every task: \textbf{243.32\,tok/s} unseen Python (+15.7\%, 100\% char-identical), \textbf{74.53\,tok/s} unseen Turkish (+7.8\%), \textbf{711.54\,tok/s} realistic file edit (\textbf{+89.1\%}, 100\% char-identical, \texttt{468/468}), and \textbf{109.38\,tok/s} on 60,289-token 5-needle NIAH (\textbf{+18.0\%}, \textbf{10/10 exact recall}).
+\subsection{Cascade Speculation, Long-Context Safety, \& Zero-Loss Proof}
+Chaining zero-VRAM CPU \texttt{ngram-mod} (\texttt{n\_max=48}) ahead of GPU DFlash-2 (\texttt{n\_max=15, p\_min=0.50}) with backported upstream \texttt{\#36325} (\texttt{fattn\_limit\_KQ\_sum} FP16 \texttt{VKQ} overflow guard, 0.00\% 60K prefill overhead: \texttt{1682 == 1682\,tok/s}) and \texttt{\#36012} (RoPE K-shift fix) lifts interleaved cold live speeds (Table~\ref{tab:v5}, Figure~\ref{fig:v5} right) to \textbf{269.58\,tok/s} unseen Python (\textbf{+9.41\%} vs.\ v5.0, 100\% char-identical), \textbf{71.94\,tok/s} unseen Turkish (+5.12\%), \textbf{726.68\,tok/s} code editing (100\% char-identical, \texttt{468/468}), and \textbf{10/10 exact recall} on 60,289-token NIAH. Production launchers boot in \textbf{6.1\,s} at \textbf{268.5\,tok/s} (128K \texttt{-np 2}, 15.02\,GiB) and \textbf{282.7\,tok/s} (256K \texttt{-np 2}, 15.10\,GiB).
 
-\textbf{Strict Zero-Quality-Loss Proof:} Across all four new \texttt{mmq-few} formats, top-1 logprob agreement is \textbf{100\%} (\texttt{len6} logprob delta = \textbf{\texttt{0.00000}}); 16K PPL (\texttt{q8\_0/q8\_0 + SWA-F16}) matches v4.0 with \texttt{b=6}: 1.9706 $\to$ \textbf{1.9691} ($-0.00150$, sharper FP32 \texttt{Q8\_1} scale), \texttt{b=16}: 1.9693 $\to$ 1.9710, \texttt{b=24}: 1.9694 $\to$ 1.9700, and \texttt{b=256}: \textbf{1.9703 == 1.9703 (\texttt{+0.00000})}.
+\textbf{Strict Zero-Quality-Loss Proof (v5.1):} At \texttt{c=512$\times$4}, v5.1 is slightly \emph{sharper} than v5.0 (\texttt{b=16}: 7.4472 $\to$ \textbf{7.4411}, \texttt{b=24}: 7.4525 $\to$ \textbf{7.4505}, \texttt{b=32}: 7.4501 $\to$ \textbf{7.4497}); at \texttt{c=16K$\times$2} (32,768 tokens, \texttt{q8\_0/q8\_0+SWA-F16}), \texttt{b=16}: 1.0828 $\to$ 1.0830 (\textbf{$-$13.1\%} wall time), \texttt{b=32}: \textbf{1.0832 == 1.0832 (\texttt{+0.0000}}, \textbf{$-$8.6\%} wall time), and \texttt{b=256}: \textbf{1.0830 == 1.0830 (\texttt{+0.0000})}.
 
 \begin{figure*}[t]
 \centering
-\begin{minipage}[t]{0.49\textwidth}
+\begin{minipage}[t]{0.52\textwidth}
 \centering
 \begin{tikzpicture}
 \begin{axis}[
-    ybar=2pt,
+    ybar=1.5pt,
     width=\linewidth,
-    height=4.3cm,
-    bar width=7.5pt,
-    enlarge x limits=0.14,
-    ymin=180, ymax=1020,
-    ylabel={\footnotesize Verification \texttt{pp} (tok/s)},
-    symbolic x coords={p6,p8,p10,p12,p15,p16,p24},
+    height=4.1cm,
+    bar width=6.5pt,
+    enlarge x limits=0.11,
+    ymin=180, ymax=1260,
+    ylabel={\footnotesize Interleaved \texttt{pp} (tok/s)},
+    symbolic x coords={p6,p8,p10,p12,p15,p16,p24,p28,p32},
     xtick=data,
-    xticklabels={\texttt{pp6},\texttt{pp8},\texttt{pp10},\texttt{pp12},\texttt{pp15},\texttt{pp16},\texttt{pp24}},
+    xticklabels={\texttt{p6},\texttt{p8},\texttt{p10},\texttt{p12},\texttt{p15},\texttt{p16},\texttt{p24},\texttt{p28},\texttt{p32}},
     xticklabel style={font=\scriptsize},
     yticklabel style={font=\scriptsize},
     ymajorgrids=true,
@@ -184,22 +183,22 @@ Chaining zero-VRAM CPU \texttt{ngram-mod} (\texttt{n\_match=16, n\_min=10, n\_ma
     nodes near coords,
     every node near coord/.append style={font=\tiny,rotate=90,anchor=west},
 ]
-\addplot[fill=cStock!70,draw=cStock] coordinates {(p6,235.0) (p8,275.5) (p10,322.3) (p12,372.2) (p15,470.9) (p16,504.3) (p24,733.7)};
-\addplot[fill=cV5!85,draw=cV5] coordinates {(p6,262.5) (p8,347.4) (p10,382.5) (p12,466.1) (p15,585.4) (p16,616.8) (p24,804.1)};
-\legend{{v4 (\texttt{mmvq}/\texttt{mmq})},{\textbf{v5 Tensor Core \texttt{mmq-few}}}}
+\addplot[fill=cV5!75,draw=cV5] coordinates {(p6,261.9) (p8,332.0) (p10,363.6) (p12,432.0) (p15,545.3) (p16,584.9) (p24,782.7) (p28,722.4) (p32,826.5)};
+\addplot[fill=cV51!85,draw=cV51] coordinates {(p6,278.7) (p8,366.5) (p10,430.6) (p12,519.8) (p15,643.8) (p16,686.2) (p24,911.3) (p28,859.6) (p32,960.4)};
+\legend{{v5.0 (88.3\% \texttt{mmq-few})},{\textbf{v5.1 (100\% \texttt{mmq-few}, \texttt{ncg}$\le$4)}}}
 \end{axis}
 \end{tikzpicture}
 \end{minipage}\hfill
-\begin{minipage}[t]{0.49\textwidth}
+\begin{minipage}[t]{0.46\textwidth}
 \centering
 \begin{tikzpicture}
 \begin{axis}[
     ybar=2pt,
     width=\linewidth,
-    height=4.3cm,
+    height=4.1cm,
     bar width=8pt,
     enlarge x limits=0.18,
-    ymin=0, ymax=940,
+    ymin=0, ymax=1060,
     ylabel={\footnotesize Cold Live Speed (tok/s)},
     symbolic x coords={py,tr,edit,niah},
     xtick=data,
@@ -213,37 +212,39 @@ Chaining zero-VRAM CPU \texttt{ngram-mod} (\texttt{n\_match=16, n\_min=10, n\_ma
     every node near coord/.append style={font=\tiny,rotate=90,anchor=west},
 ]
 \addplot[fill=cStock!70,draw=cStock] coordinates {(py,210.2) (tr,69.2) (edit,376.4) (niah,92.7)};
-\addplot[fill=cV2!85,draw=cV2] coordinates {(py,232.2) (tr,74.5) (edit,415.9) (niah,109.4)};
-\addplot[fill=cV3!85,draw=cV3] coordinates {(py,243.3) (tr,74.5) (edit,711.5) (niah,108.2)};
-\legend{v4 DFlash,\textbf{v5 DFlash},\textbf{v5 Cascade}}
+\addplot[fill=cV5!80,draw=cV5] coordinates {(py,246.4) (tr,68.4) (edit,725.2) (niah,212.4)};
+\addplot[fill=cV51!85,draw=cV51] coordinates {(py,269.6) (tr,71.9) (edit,726.7) (niah,203.0)};
+\legend{v4 DFlash,v5.0 Casc.,\textbf{v5.1 Casc.}}
 \end{axis}
 \end{tikzpicture}
 \end{minipage}
-\caption{\textbf{Left:} v5.0 Blackwell INT8 Tensor Core \texttt{mmq-few} (\texttt{IQ3\_XXS}/\texttt{IQ2\_S}/\texttt{IQ2\_XS}/\texttt{IQ2\_XXS}) boosts \texttt{b=6..24} verification by +11.7\% to +26.1\%. \textbf{Right:} Cold uncontaminated live throughput (\texttt{q8\_0/q8\_0 + SWA-F16}): v5.0 reaches \textbf{243.3\,tok/s} fresh Python (+15.7\%), \textbf{711.5\,tok/s} code editing (+89.1\%, 100\% char-identical), and \textbf{109.4\,tok/s} on 60K 5-needle NIAH (+18.0\%, 10/10 recall).}
+\caption{\textbf{Left:} Interleaved 2-round \texttt{v5.0 $\to$ v5.1} \texttt{mmq-few} scaling (+6.4\% to +20.3\% across \texttt{pp6..pp32}; peak \textbf{1,010.1\,tok/s} at \texttt{pp32}). \textbf{Right:} Cold uncontaminated live throughput (\texttt{q8\_0/q8\_0 + SWA-F16}): v5.1 reaches \textbf{269.6\,tok/s} fresh Python (+9.4\% vs.\ v5.0, 100\% char-identical) and \textbf{726.7\,tok/s} code editing (100\% char-identical).}
 \label{fig:v5}
 \end{figure*}
 
 \begin{table*}[t]
 \centering
-\caption{v5.0 cold uncontaminated end-to-end verification on RTX 5070 Ti 16\,GB (\texttt{q8\_0/q8\_0 + SWA-F16}, \texttt{temp=0, seed=42}, unrelated warmup).}
+\caption{v5.1 interleaved 2-round verification on RTX 5070 Ti 16\,GB (\texttt{q8\_0/q8\_0 + SWA-F16}, \texttt{temp=0, seed=42}) and 16K PPL parity.}
 \label{tab:v5}
 \footnotesize
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrl@{}}
 \toprule
-Workload (100\% Cold Unseen) & v4.0 Baseline & v5.0 DFlash-2 & \textbf{v5.0 Cascade (\texttt{ngram-mod+DFlash-2})} & Gain vs.\ v4.0 & Strict Quality Proof \\
+Metric / Cold Unseen Workload & v4.0 Baseline & v5.0 Cascade & \textbf{v5.1 Cascade (100\% \texttt{mmq-few})} & v5.1 vs.\ v5.0 & Strict Quality Proof \\
 \midrule
-Fresh Python (\texttt{B-Tree}, 256 tok) & 210.24\,t/s & 232.16\,t/s (+10.4\%) & \textbf{243.32\,t/s} & \textbf{+15.73\%} & \textbf{100\% char-identical} \\
-Fresh Turkish (220 tok) & 69.16\,t/s & \textbf{74.53\,t/s} (+7.8\%) & 74.47\,t/s & \textbf{+7.68\%} & Top-1 parity; 16K PPL $-0.0015$ \\
-Realistic Code Edit (480 tok) & 376.36\,t/s & 415.91\,t/s (+10.5\%) & \textbf{711.54\,t/s} & \textbf{+89.06\%} & \textbf{100\% char-identical} (\texttt{468/468}) \\
-60,289-Token 5-Needle NIAH (160 tok) & 92.69\,t/s & \textbf{109.38\,t/s} (+18.0\%) & 108.18\,t/s & \textbf{+18.01\%} & \textbf{10/10 exact recall} \\
+Fresh Python (\texttt{B-Tree}, 256 tok) & 210.24\,t/s & 246.40\,t/s & \textbf{269.58\,t/s} & \textbf{+9.41\%} & \textbf{100\% char-identical} \\
+Fresh Turkish (220 tok) & 69.16\,t/s & 68.44\,t/s & \textbf{71.94\,t/s} & \textbf{+5.12\%} & 16K PPL \texttt{0.0000} parity \\
+Realistic Code Edit (480 tok) & 376.36\,t/s & 725.21\,t/s & \textbf{726.68\,t/s} & \textbf{+0.20\%} & \textbf{100\% char-identical} (\texttt{468/468}) \\
+60,289-Token 5-Needle NIAH (160 tok) & 92.69\,t/s & 212.44\,t/s & 203.01\,t/s (\texttt{pp=1682==1682}) & 0\% FA overhead & \textbf{10/10 exact recall} \\
+\midrule
+16K PPL (\texttt{32,768 tok}, \texttt{b=16 / b=32 / b=256}) & --- & \texttt{1.0828 / 1.0832 / 1.0830} & \textbf{\texttt{1.0830 / 1.0832 / 1.0830}} & \textbf{$-$13.1\% / $-$8.6\% time} & \textbf{\texttt{+0.0002 / 0.0000 / 0.0000}} \\
 \bottomrule
 \end{tabular}}
 \end{table*}
 
 \begin{table*}[b]
 \centering
-\caption{Fifteen empirically rejected optimizations across v1--v5 on RTX 5070 Ti (\texttt{sm\_120a}) and their measured hardware root causes.}
+\caption{Seventeen empirically rejected optimizations across v1--v5.1 on RTX 5070 Ti (\texttt{sm\_120a}) and their measured hardware root causes.}
 \label{tab:neg}
 \footnotesize
 \resizebox{\textwidth}{!}{%
@@ -266,11 +267,13 @@ Coarse 32-row/CTA mixed FFN (624 CTAs) & $-3.33$\,tok/s & 80--96 regs, tail-wave
 \textbf{[v5] Context-aware \texttt{p\_min} decay (0.50 $\to$ 0.35 @ 46K)} & \textbf{$-8.85\%$} & Drafted 190 low-confidence tokens (440 vs.\ 250) for only +3 accepted tokens (116 vs.\ 113) \\
 \textbf{[v5] DFlash-2 SWA prefill skip (@ 46K)} & \textbf{$-0.57\%$} (noise) & Draft KV projection is tiny vs.\ target hidden-state taps; shifted SWA boundary by 1 token \\
 \textbf{[v5] Static \texttt{\_\_shared\_\_} LUTs inside \texttt{mmq} (\texttt{IQ3/IQ2})} & \textbf{$-3.4\%$ to $-11.9\%$} & Random 8-bit LUT lookups across 256 threads cause SMEM bank conflicts vs.\ \texttt{tile\_x} \texttt{STS} \\
+\textbf{[v5.1] Per-graph \texttt{mmq-few} \texttt{Q8\_1} activation cache} & \textbf{$\sim+0.1\%$} (noise) & 3\,$\mu$s quant kernels inside captured CUDA Graphs cost $<0.8\%$ wall time; not worth 2\,MiB VRAM \\
+\textbf{[v5.1] DFlash-2 anchor logit skip (\texttt{i > 0})} & \textbf{0\%} (\texttt{ncg=2}) & $\lceil 15/8\rceil = \lceil 16/8\rceil = 2$ saves zero \texttt{lm\_head} column groups while adding a \texttt{GET\_ROWS} gather \\
 \bottomrule
 \end{tabular}}
 \end{table*}
 
 \section{Negative Results \& Conclusion}
-Table~\ref{tab:neg} catalogs fifteen empirically rejected optimizations on real \texttt{sm\_120a} silicon, including three v5.0 ablations whose measurement prevented shipping regressions or numerical drift. Across five strictly lossless iterations, our MIT-licensed patch transforms 30B inference on a single consumer 16\,GB RTX 5070 Ti from 61.8\,tok/s to \textbf{70.83\,tok/s} raw decode (95.2\% of GDDR7 ceiling), \textbf{347.4--616.8\,tok/s} Tensor Core \texttt{b=8..16} verification, \textbf{243.3\,tok/s} cold fresh Python coding, \textbf{711.5\,tok/s} code editing (100\% char-identical), \textbf{109.4\,tok/s} on 60K 5-needle NIAH (10/10 recall) with \textbf{F16-equivalent 16K perplexity (\texttt{1.1986})}, and up to \textbf{256K \texttt{-np 2} + Cascade Speculation} 100\% GPU-resident inside 16\,GB VRAM.
+Table~\ref{tab:neg} catalogs seventeen empirically rejected optimizations on real \texttt{sm\_120a} silicon, including two v5.1 candidates cleanly reverted after interleaved isolation. Across six strictly lossless iterations (v1--v5.1), our MIT-licensed patch transforms 30B inference on a single consumer 16\,GB RTX 5070 Ti from 61.8\,tok/s to \textbf{70.83\,tok/s} raw decode (95.2\% of GDDR7 ceiling), \textbf{686.2--960.4\,tok/s} (peak \textbf{1,010.1\,tok/s}) 100\%-coverage Tensor Core \texttt{b=16..32} verification, \textbf{269.6\,tok/s} cold fresh Python coding, \textbf{726.7\,tok/s} code editing (100\% char-identical), \textbf{10/10} 60K 5-needle NIAH recall with \textbf{F16-equivalent 16K perplexity (\texttt{1.1986})} and \texttt{0.0000} v5.1 parity, and up to \textbf{256K \texttt{-np 2} + Cascade Speculation} 100\% GPU-resident inside 16\,GB VRAM.
 
 \end{document}

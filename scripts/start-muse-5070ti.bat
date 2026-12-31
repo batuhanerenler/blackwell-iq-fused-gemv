@@ -1,8 +1,9 @@
 @echo off
 setlocal
-REM RTX 5070 Ti 16 GB optimal v5.0 launcher for Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
-REM - Blackwell sm_120a INT8 Tensor Core mmq-few (IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S, b=5..24)
+REM RTX 5070 Ti 16 GB optimal v5.1 launcher for Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
+REM - 100% Blackwell sm_120a INT8 Tensor Core mmq-few (all 13 formats incl. Q2_K/Q2_0/IQ1_S/IQ1_M/IQ4_XS, b=5..32)
 REM - Multi-Shape CUDA Graph Cache (32 shape slots, zero DFlash-2 warmup-reset thrashing)
+REM - Upstream #36325 FlashAttention FP16 overflow guard & #36012 RoPE K-shift fix
 REM - Hybrid SWA-F16 KV Cache (LLAMA_KV_SWA_F16=1): 39 SWA layers in lossless F16, 13 global in Q8_0 (or Q4_0 for 256K)
 REM - Blackwell Native In-Tile Dequant Tensor Core MMA FlashAttention (0 temp F16 VRAM)
 REM - Cascade Speculative Decoding: zero-VRAM CPU ngram-mod (up to 48 tokens/step on edits) -> GPU DFlash-2 (p_min=0.50)
@@ -17,7 +18,7 @@ if "%DRAFT%"=="" set "DRAFT=%CD%\models\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
 set LLAMA_KV_SWA_F16=1
 
 if exist "%DRAFT%" (
-  echo [start-muse-5070ti] Launching v5.0 ^(Tensor Core mmq-few + Multi-Shape CUDA Graph + Q8_0/SWA-F16 + Cascade ngram-mod/DFlash-2, 128K -np 2^)...
+  echo [start-muse-5070ti] Launching v5.1 ^(100%% Tensor Core mmq-few b=5..32 + Multi-Shape CUDA Graph + Q8_0/SWA-F16 + Cascade ngram-mod/DFlash-2, 128K -np 2^)...
   "%BIN_DIR%\llama-server.exe" ^
     -m "%MODEL%" ^
     --alias "Muse-Glimmer-1.5-30B" ^
@@ -46,7 +47,7 @@ if exist "%DRAFT%" (
     --top-p 0.95 ^
     --top-k 64
 ) else (
-  echo [start-muse-5070ti] Draft model not found; launching v5.0 with zero-VRAM ngram-mod...
+  echo [start-muse-5070ti] Draft model not found; launching v5.1 with zero-VRAM ngram-mod...
   "%BIN_DIR%\llama-server.exe" ^
     -m "%MODEL%" ^
     --alias "Muse-Glimmer-1.5-30B" ^
