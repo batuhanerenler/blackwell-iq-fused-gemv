@@ -1,7 +1,7 @@
-# Full-Stack 16 GB Blackwell LLM Inference (v5.1): 100% Tensor Core `mmq-few` (`b=5..32`), Lossless IQ/K-Quant Fusion, Multi-Shape CUDA Graphs, Quantized MMA FlashAttention, and Cascade Speculation
+# Full-Stack 16 GB Blackwell LLM Inference (v5.2): 57/57 Fused Tensor Core `mmq-few`, Lossless IQ/K-Quant Fusion, Multi-Shape CUDA Graphs, Quantized MMA FlashAttention, and Tile-Aligned Cascade Speculation
 
 **Author:** Batuhan Erenler  
-**Date:** December 2026  
+**Date:** January 2027  
 **Target Hardware:** NVIDIA GeForce RTX 5070 Ti 16 GB (`sm_120a`, Blackwell, 70 SMs, 48 MB L2, 896 GB/s nominal GDDR7)  
 **Target Model:** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` (27.85B params, 9.924 GB GPU weights, 13 mixed quant formats, 39 SWA + 13 Global layers, 16:1 GQA) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.755 GiB, 5 layers, 2048 SWA KV)  
 **Base Commit:** `ggml-org/llama.cpp` @ `9835ebd` (CUDA Toolkit 13.0.88, Driver 610.88 / CUDA 13.3 runtime)  
@@ -55,9 +55,15 @@ Strict 16K context perplexity parity (32,768 tokens) confirms **`0.0000`** drift
   - `c=16K × 2` (32,768 tokens): `b=16: 1.0828 → 1.0830` (`-13.1%` wall time), `b=32: 1.0832 == 1.0832` (`0.0000` delta, `-8.6%` wall time), `b=256: 1.0830 == 1.0830` (`0.0000` delta).
 - **Production Launchers (RTX 5070 Ti 16 GB):** 128K `-np 2` (`15,016 MiB`, `268.51 tok/s`) & 256K `-np 2` (`15,104 MiB`, `282.66 tok/s`), both `6.1s` cold boot.
 
+## 2.4 [v5.2] 57/57 Fused `gate+up+SwiGLU` `mmq-few`, Tile-Aligned `ngram63`, & Yield-Worker Fix
+- **57/57 Inlined Interleaved Fused `mmq-few` (`ncg=2`, `b=9..16`):** 37 canonical pairs cover 52/52 Muse-Glimmer mixed/same-type `D4` FFN + 5/5 DFlash-2 `Q4_K` (`DS4`) FFN + all 17 same-type integer formats. Identical register/SMEM budget to unfused `nmt=2`; `0.000000` PPL diff (`c=512 ub=16: 7.444500`, `c=16K 32,768 tok: 1.083100`); isolated `pp16` **+7.24%** (`663.94 → 711.98`, peak **`758.4 tok/s`**), live ABCCBA `FRESH_PY` **+4.38%**, `NIAH_60K` **+2.92%**.
+- **Tile-Aligned `--spec-ngram-mod-n-max 63` & Upstream `#36248` Yield-Worker Fix:** Bypasses the `b=49` MMQ tile cliff (`-13.8%` vs `b=48`) to hit `b=64` (`+28.9%` over `b=49`) and removes 3 idle worker-thread wake stalls per speculative round. Interleaved 2-round ABBA live gains (`v5.1 → v5.2`): `CODE_EDIT` **+12.38%** (`699.81 → 786.48`, cold peak **`877.21`**), `NIAH_60K` **+7.47%** (`186.74 → 200.68`, cold peak **`229.50`**, **10/10 recall**), `FRESH_PY` cold peak **`291.11 tok/s`**, **4/4 `eq=True` char-identical**.
+
 ---
 
-## 3. Seventeen Empirically Rejected Optimizations (v1–v5.1)
+## 3. Twenty-One Empirically Rejected Optimizations (v1–v5.2)
+
+- **#18–#21 (v5.2):** `--backend-sampling` (`-6.80%` 60K NIAH), scalar fused `dflash2_conv` (`-8.51%` `FRESH_PY` vs vectorized+PDL CUDA Graph micro-kernels), `min_ncols=4` (`-6.58%` `FRESH_TR` + `eq=False`), and `p_min=0.45/0.55` (`-6%..-12%`, confirming `0.50` optimum).
 
 Includes v1–v5.0 ablations #1–#15 plus two new **v5.1** ablations cleanly reverted after interleaved isolation:
 - **#16 [v5.1] Per-graph `mmq-few` `src1` `Q8_1` activation cache (`mmq_few_q8_cache`):** Bit-exact (`exact_txt=True`, `exact_acc=True`), but inside captured Blackwell CUDA graphs `quantize_mmq_few_q8_1_cuda` takes only ~3 µs/call, yielding `~+0.1%` net delta (`FRESH_PY -0.36%`, `FRESH_TR +0.63%`, `CODE_EDIT +0.54%`, `NIAH_60K -0.46%`) — below WDDM noise while adding 2 MiB persistent VRAM and invalidation complexity. Reverted.

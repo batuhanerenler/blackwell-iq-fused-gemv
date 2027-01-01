@@ -581,7 +581,7 @@ index 55f66c4..cd977a4 100644
              const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
              need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 5d131a0..ac68e80 100644
+index 5d131a0..c83c036 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -1,6 +1,7 @@
@@ -716,7 +716,31 @@ index 5d131a0..ac68e80 100644
                  ggml_cuda_mm_fusion_args_host fusion_data{};
                  fusion_data.gate       = gate->src[0];
                  fusion_data.x_scale    = ggml_get_src_scale(up, 0);
-@@ -2966,28 +3037,40 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -2575,6 +2646,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 break;
+             }
+ 
++            if (op == GGML_OP_MUL_MAT && ggml_cuda_should_use_mmq_few_fused(up, gate, glu)) {
++                ggml_cuda_mul_mat_q_few_fused(*cuda_ctx, up->src[0], gate->src[0], src1, glu);
++                fused_mul_mat_vec = true;
++                fused_node_count  = 3;
++                break;
++            }
++
+             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate->src[0];
+@@ -2810,7 +2888,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             ggml_tensor * gate = glu->src[0];
+             ggml_tensor * up   = glu->src[1];
+             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
++            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
++                       ggml_cuda_mmq_few_fusion_matches(up, gate, glu, cuda_ctx->device))) {
+                 for (const ggml_tensor * mm : { gate, up }) {
+                     for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                         if (mm->src[j]) {
+@@ -2966,28 +3045,40 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
          return env == nullptr || atoi(env) != 0;
      }();
  
@@ -768,7 +792,7 @@ index 5d131a0..ac68e80 100644
      }
  
      if (producers.empty()) {
-@@ -3005,7 +3088,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -3005,7 +3096,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
@@ -777,7 +801,7 @@ index 5d131a0..ac68e80 100644
              it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
          }
      }
-@@ -3014,10 +3097,10 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -3014,10 +3105,10 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
          if (info.last < 0) {
              continue;
          }
@@ -938,10 +962,20 @@ index 760a7d9..7730135 100644
  #else
      const bool use_cuda_graph = false;
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index edbe7db..b728a92 100644
+index edbe7db..1b3e573 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
-@@ -23,7 +23,7 @@ using namespace ggml_cuda_mma;
+@@ -10,7 +10,9 @@
+ #include "mmvq.cuh"
+ #include "quantize.cuh"
+ #include "quantize-unpack.cuh"
++#include "unary.cuh"
+ 
++#include <algorithm>
+ #include <type_traits>
+ 
+ // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+@@ -23,7 +25,7 @@ using namespace ggml_cuda_mma;
  // Its warps split K in units of 256 values and copy raw src0 rows into their own cp.async ring, src1 is quantized to the MMA fragment layout.
  // MUL_MAT_ID: one column group per expert and CUDA block, for short rows the warps split the rows instead of K (64 rows per block).
  
@@ -950,7 +984,7 @@ index edbe7db..b728a92 100644
  static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
  static constexpr int MMQ_FEW_NWARPS  = 4;
  
-@@ -36,10 +36,18 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
+@@ -36,10 +38,18 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
  static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
      switch (type) {
          case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
@@ -969,7 +1003,7 @@ index edbe7db..b728a92 100644
          case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
          case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
          case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
-@@ -94,9 +102,12 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
+@@ -94,9 +104,12 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
  
  // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
  static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
@@ -985,7 +1019,7 @@ index edbe7db..b728a92 100644
  }
  
  // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
-@@ -526,10 +537,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const
+@@ -526,10 +539,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const
              const int grid_hi = iq3s_grid[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
              const int sign_lo = (bx->signs[4*s + k_lo/2] >> (4*(k_lo % 2))) & 0x0F;
              const int sign_hi = (bx->signs[4*s + k_hi/2] >> (4*(k_hi % 2))) & 0x0F;
@@ -998,7 +1032,7 @@ index edbe7db..b728a92 100644
              ls[r] = 1 + 2*((bx->scales[s/2] >> (4*(s % 2))) & 0x0F);
          }
          mmq_few_mma_add<GGML_TYPE_IQ3_S>(lo, hi, ls, yf, s, sum_d);
-@@ -537,6 +546,355 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const
+@@ -537,6 +548,355 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const
      mmq_few_add_scaled(sum, d, sum_d);
  }
  
@@ -1354,7 +1388,7 @@ index edbe7db..b728a92 100644
  // The doubled E2M1 values of the 4 nibbles in the low 16 bits of q as int8, like get_int_from_table_16.
  static __device__ __forceinline__ int mmq_few_e2m1_x4(const int q) {
      const uint32_t * table32 = (const uint32_t *) kvalues_fp4;
-@@ -679,12 +1037,28 @@ template <ggml_type type, int ncg>
+@@ -679,12 +1039,28 @@ template <ggml_type type, int ncg>
  static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
      if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4) {
          mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
@@ -1383,7 +1417,7 @@ index edbe7db..b728a92 100644
      } else if constexpr (type == GGML_TYPE_IQ3_S) {
          mmq_few_vec_dot_iq3_s<ncg>(x, yf, sum);
      } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-@@ -1402,6 +1776,9 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+@@ -1402,6 +1778,9 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
          case 3:
              launch_mul_mat_q_few<type, 3, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
              break;
@@ -1393,7 +1427,7 @@ index edbe7db..b728a92 100644
          default:
              GGML_ABORT("fatal error");
      }
-@@ -1566,6 +1943,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1566,6 +1945,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
  
      ggml_cuda_pool_alloc<int>  pairs(ctx.pool());
      ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
@@ -1401,7 +1435,7 @@ index edbe7db..b728a92 100644
      int npairs_max = 0;
      if (ids) {
          GGML_ASSERT(ids->type == GGML_TYPE_I32);
-@@ -1584,6 +1962,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1584,6 +1964,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
  
          pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
          src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
@@ -1409,7 +1443,7 @@ index edbe7db..b728a92 100644
          quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
              ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
              dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream);
-@@ -1592,40 +1971,65 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1592,40 +1973,65 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
          GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
  
          src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
@@ -1485,7 +1519,7 @@ index edbe7db..b728a92 100644
              break;
          default:
              GGML_ABORT("unsupported type for few-row MMQ");
-@@ -1688,17 +2092,25 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+@@ -1688,17 +2094,25 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
      if (has_ids) { // after MMVQ, which is faster up to its max. batch size
          return get_mmvq_mmid_max_batch(type, cc) + 1;
      }
@@ -1522,6 +1556,480 @@ index edbe7db..b728a92 100644
      }
  }
  
+@@ -1758,6 +2172,440 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
+ }
+ 
++// -----------------------------------------------------------------------------
++// Fused gate + up + GLU few-row MMQ (100% inlined interleaved K-loop, nmt=1 up + nmt=1 gate).
++// Shares ONE quantized src1_q in registers (yf) across both up and gate, ONE warp reduction,
++// and fuses GLU directly in write-back. Canonicalized with type_a <= type_b + a_is_gate.
++// Enabled for ncg in {2, 3} (9..24 tokens): matches unfused nunits_stage=1 (0.000000 PPL diff)
++// and eliminates 50% of src1 quantizations + 100% of GLU launches & intermediate DRAM traffic.
++// -----------------------------------------------------------------------------
++
++#define MMQ_FEW_FUSED_PAIRS(X) \
++    X(GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0)    \
++    X(GGML_TYPE_Q2_K,    GGML_TYPE_Q2_K)    \
++    X(GGML_TYPE_Q2_K,    GGML_TYPE_IQ2_XS)  \
++    X(GGML_TYPE_Q2_K,    GGML_TYPE_IQ3_S)   \
++    X(GGML_TYPE_Q2_K,    GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_Q3_K,    GGML_TYPE_Q3_K)    \
++    X(GGML_TYPE_Q3_K,    GGML_TYPE_IQ3_S)   \
++    X(GGML_TYPE_Q3_K,    GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_Q3_K,    GGML_TYPE_IQ1_M)   \
++    X(GGML_TYPE_Q4_K,    GGML_TYPE_Q4_K)    \
++    X(GGML_TYPE_Q5_K,    GGML_TYPE_Q5_K)    \
++    X(GGML_TYPE_Q6_K,    GGML_TYPE_Q6_K)    \
++    X(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS) \
++    X(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS) \
++    X(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0)    \
++    X(GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_XS)  \
++    X(GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ3_XXS) \
++    X(GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ1_S)   \
++    X(GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ3_S)   \
++    X(GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS) \
++    X(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S)   \
++    X(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S)   \
++    X(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ1_S,   GGML_TYPE_IQ1_S)   \
++    X(GGML_TYPE_IQ1_S,   GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ4_NL,  GGML_TYPE_IQ4_NL)  \
++    X(GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S)   \
++    X(GGML_TYPE_IQ3_S,   GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ3_S,   GGML_TYPE_Q2_0)    \
++    X(GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S)   \
++    X(GGML_TYPE_IQ2_S,   GGML_TYPE_Q2_0)    \
++    X(GGML_TYPE_IQ4_XS,  GGML_TYPE_IQ4_XS)  \
++    X(GGML_TYPE_IQ1_M,   GGML_TYPE_IQ1_M)   \
++    X(GGML_TYPE_MXFP4,   GGML_TYPE_MXFP4)   \
++    X(GGML_TYPE_Q2_0,    GGML_TYPE_Q2_0)
++
++static constexpr __host__ __device__ bool mmq_few_fused_pair_supported(const ggml_type ta, const ggml_type tb) {
++    const ggml_type a = ta <= tb ? ta : tb;
++    const ggml_type b = ta <= tb ? tb : ta;
++#define MMQ_FEW_PAIR_CHECK(TA, TB) if (a == (TA) && b == (TB)) return true;
++    MMQ_FEW_FUSED_PAIRS(MMQ_FEW_PAIR_CHECK)
++#undef MMQ_FEW_PAIR_CHECK
++    return false;
++}
++
++template <ggml_type type_a, ggml_type type_b, int ncg>
++__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
++static __global__ void mul_mat_q_few_fused_interleaved(
++        const char * x_a, const int64_t stride_row_a, const int64_t stride_channel_a, const int64_t stride_sample_a,
++        const char * x_b, const int64_t stride_row_b, const int64_t stride_channel_b, const int64_t stride_sample_b,
++        const int4 * y_ptr, void * dst,
++        const int nunits, const int nrows_x, const int ncols_dst, const int stride_col_dst,
++        const int channel_ratio, const int stride_channel_dst,
++        const int sample_ratio, const int stride_sample_dst,
++        const bool x_is_constant, const bool a_is_gate,
++        const ggml_glu_op glu_op, const float glu_limit, const ggml_type type_dst) {
++#if defined(CP_ASYNC_AVAILABLE)
++    constexpr int  nwarps         = MMQ_FEW_NWARPS;
++    constexpr int  warp_size      = ggml_cuda_get_physical_warp_size();
++    static_assert(warp_size == WARP_SIZE, "unsupported warp size");
++    constexpr int  nstages        = 2;
++
++    constexpr int  unit_a         = mmq_few_unit_size(type_a);
++    constexpr bool unaligned_a    = mmq_few_unaligned(type_a, 1);
++    constexpr int  nchunks_a      = mmq_few_nchunks(type_a, 1);
++    constexpr int  sram_stride_a  = mmq_few_sram_stride(type_a, 1);
++    constexpr int  nbytes_stage_a = MMQ_FEW_NROWS*sram_stride_a;
++    constexpr int  ncopies_a      = MMQ_FEW_NROWS*nchunks_a;
++
++    constexpr int  unit_b         = mmq_few_unit_size(type_b);
++    constexpr bool unaligned_b    = mmq_few_unaligned(type_b, 1);
++    constexpr int  nchunks_b      = mmq_few_nchunks(type_b, 1);
++    constexpr int  sram_stride_b  = mmq_few_sram_stride(type_b, 1);
++    constexpr int  nbytes_stage_b = MMQ_FEW_NROWS*sram_stride_b;
++    constexpr int  ncopies_b      = MMQ_FEW_NROWS*nchunks_b;
++
++    extern __shared__ char data_mmq_few[];
++    char * ring_a = data_mmq_few + threadIdx.y*nstages*(nbytes_stage_a + nbytes_stage_b);
++    char * ring_b = ring_a + nstages*nbytes_stage_a;
++
++    const int row0        = blockIdx.x * MMQ_FEW_NROWS;
++    const int channel_dst = blockIdx.y;
++    const int sample_dst  = blockIdx.z;
++    const int nchannels   = gridDim.y;
++
++    const int src_sample  = sample_dst / sample_ratio;
++    const int src_channel = channel_dst / channel_ratio;
++
++    x_a += int64_t(src_sample)*stride_sample_a + int64_t(src_channel)*stride_channel_a;
++    x_b += int64_t(src_sample)*stride_sample_b + int64_t(src_channel)*stride_channel_b;
++    const int64_t offset_dst = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
++    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*MMQ_FEW_Q8_1_INT4;
++
++    auto load_stage = [&](const int stage, const int iu0) {
++        const unsigned int dst_a = ggml_cuda_cvta_generic_to_shared(ring_a + stage*nbytes_stage_a);
++#pragma unroll
++        for (int c0 = 0; c0 < ncopies_a; c0 += warp_size) {
++            const int c  = c0 + threadIdx.x;
++            const int i  = c / nchunks_a;
++            const int ic = c % nchunks_a;
++            if (ncopies_a % warp_size == 0 || c < ncopies_a) {
++                const int row = min(row0 + i, nrows_x - 1);
++                const char * src = x_a + int64_t(row)*stride_row_a + int64_t(iu0)*unit_a;
++                if constexpr (unaligned_a) {
++                    const int off = (uintptr_t) src % 16;
++                    if (16*ic < off + unit_a) {
++                        cp_async_cg_16<0>(dst_a + i*sram_stride_a + 16*ic, src - off + 16*ic);
++                    }
++                } else {
++                    cp_async_cg_16<0>(dst_a + i*sram_stride_a + 16*ic, src + 16*ic);
++                }
++            }
++        }
++        const unsigned int dst_b = ggml_cuda_cvta_generic_to_shared(ring_b + stage*nbytes_stage_b);
++#pragma unroll
++        for (int c0 = 0; c0 < ncopies_b; c0 += warp_size) {
++            const int c  = c0 + threadIdx.x;
++            const int i  = c / nchunks_b;
++            const int ic = c % nchunks_b;
++            if (ncopies_b % warp_size == 0 || c < ncopies_b) {
++                const int row = min(row0 + i, nrows_x - 1);
++                const char * src = x_b + int64_t(row)*stride_row_b + int64_t(iu0)*unit_b;
++                if constexpr (unaligned_b) {
++                    const int off = (uintptr_t) src % 16;
++                    if (16*ic < off + unit_b) {
++                        cp_async_cg_16<0>(dst_b + i*sram_stride_b + 16*ic, src - off + 16*ic);
++                    }
++                } else {
++                    cp_async_cg_16<0>(dst_b + i*sram_stride_b + 16*ic, src + 16*ic);
++                }
++            }
++        }
++    };
++
++    int off_a[2] = {0, 0};
++    if constexpr (unaligned_a) {
++        off_a[0] = (uintptr_t) (x_a + int64_t(min(row0 + int(threadIdx.x)/4 + 0, nrows_x - 1))*stride_row_a) % 16;
++        off_a[1] = (uintptr_t) (x_a + int64_t(min(row0 + int(threadIdx.x)/4 + 8, nrows_x - 1))*stride_row_a) % 16;
++    }
++    int off_b[2] = {0, 0};
++    if constexpr (unaligned_b) {
++        off_b[0] = (uintptr_t) (x_b + int64_t(min(row0 + int(threadIdx.x)/4 + 0, nrows_x - 1))*stride_row_b) % 16;
++        off_b[1] = (uintptr_t) (x_b + int64_t(min(row0 + int(threadIdx.x)/4 + 8, nrows_x - 1))*stride_row_b) % 16;
++    }
++
++    if (!x_is_constant) {
++        ggml_cuda_pdl_sync();
++    }
++
++    const int iu_begin = threadIdx.y;
++    if (iu_begin < nunits) {
++        load_stage(0, iu_begin);
++    }
++    cp_async_commit_group();
++
++    if (x_is_constant) {
++        ggml_cuda_pdl_sync();
++    }
++
++    auto load_y = [&](mmq_few_y_frag (&yf)[ncg], const int iu) {
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++            mmq_few_load_y(yf[c], y + (int64_t(iu)*ncg + c)*MMQ_FEW_Q8_1_INT4);
++        }
++    };
++
++    mmq_few_y_frag yf[ncg];
++    if (iu_begin < nunits) {
++        load_y(yf, iu_begin);
++    }
++
++    float sum_a[ncg][4] = {{0.0f}};
++    float sum_b[ncg][4] = {{0.0f}};
++
++    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += nwarps) {
++        const int iu_load = iu0 + nwarps;
++        if (iu_load < nunits) {
++            load_stage((iter + 1) & 1, iu_load);
++        }
++        cp_async_commit_group();
++
++        cp_async_wait_group<1>();
++        ggml_cuda_syncwarp();
++
++        const char * xsa = ring_a + (iter & 1)*nbytes_stage_a;
++        const char * xsb = ring_b + (iter & 1)*nbytes_stage_b;
++        const int off_sa = unaligned_a ? (iu0*unit_a) % 16 : 0;
++        const int off_sb = unaligned_b ? (iu0*unit_b) % 16 : 0;
++
++        const char * const xra[2] = {
++            xsa + (threadIdx.x/4 + 0)*sram_stride_a + (off_a[0] + off_sa) % 16,
++            xsa + (threadIdx.x/4 + 8)*sram_stride_a + (off_a[1] + off_sa) % 16,
++        };
++        const char * const xrb[2] = {
++            xsb + (threadIdx.x/4 + 0)*sram_stride_b + (off_b[0] + off_sb) % 16,
++            xsb + (threadIdx.x/4 + 8)*sram_stride_b + (off_b[1] + off_sb) % 16,
++        };
++        mmq_few_vec_dot<type_a, ncg>(xra, yf, sum_a);
++        mmq_few_vec_dot<type_b, ncg>(xrb, yf, sum_b);
++
++        if (iu_load < nunits) {
++            load_y(yf, iu_load);
++        }
++        ggml_cuda_syncwarp();
++    }
++    cp_async_wait_all();
++
++    ggml_cuda_pdl_lc();
++
++    constexpr int nsum = ncg*4;
++    float * a_flat = &sum_a[0][0];
++    float * b_flat = &sum_b[0][0];
++
++    float * buf_sum = (float *) data_mmq_few;
++    __syncthreads();
++    if (threadIdx.y > 0) {
++        const int base = (threadIdx.y - 1)*(2*nsum);
++#pragma unroll
++        for (int i = 0; i < nsum; ++i) {
++            buf_sum[(base + i)*warp_size + threadIdx.x]        = a_flat[i];
++            buf_sum[(base + nsum + i)*warp_size + threadIdx.x] = b_flat[i];
++        }
++    }
++    __syncthreads();
++    if (threadIdx.y > 0) {
++        return;
++    }
++#pragma unroll
++    for (int w = 0; w < nwarps - 1; ++w) {
++        const int base = w*(2*nsum);
++#pragma unroll
++        for (int i = 0; i < nsum; ++i) {
++            a_flat[i] += buf_sum[(base + i)*warp_size + threadIdx.x];
++            b_flat[i] += buf_sum[(base + nsum + i)*warp_size + threadIdx.x];
++        }
++    }
++
++    auto write_out = [&](auto * dst_p) {
++        using dst_t = std::remove_pointer_t<decltype(dst_p)>;
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                const int i = row0 + tile<16, 8, int>::get_i(l);
++                const int j = c*MMQ_FEW_NCOLS + tile<16, 8, int>::get_j(l);
++                if (i < nrows_x && j < ncols_dst) {
++                    const float g = a_is_gate ? sum_a[c][l] : sum_b[c][l];
++                    const float u = a_is_gate ? sum_b[c][l] : sum_a[c][l];
++                    dst_p[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, g, u, glu_limit));
++                }
++            }
++        }
++    };
++    switch (type_dst) {
++        case GGML_TYPE_F32:  write_out((float *) dst + offset_dst);       break;
++        case GGML_TYPE_BF16: write_out((nv_bfloat16 *) dst + offset_dst); break;
++        default: __trap();
++    }
++#else
++    GGML_UNUSED_VARS(x_a, stride_row_a, stride_channel_a, stride_sample_a,
++        x_b, stride_row_b, stride_channel_b, stride_sample_b,
++        y_ptr, dst, nunits, nrows_x, ncols_dst, stride_col_dst,
++        channel_ratio, stride_channel_dst, sample_ratio, stride_sample_dst,
++        x_is_constant, a_is_gate, glu_op, glu_limit, type_dst);
++    NO_DEVICE_CODE;
++#endif // defined(CP_ASYNC_AVAILABLE)
++}
++
++template <ggml_type type_a, ggml_type type_b, int ncg>
++static void launch_mul_mat_q_few_fused_pair(
++        const ggml_tensor * x_a, const ggml_tensor * x_b, const ggml_tensor * src1, ggml_tensor * glu,
++        const int4 * src1_q, const bool a_is_gate, cudaStream_t stream) {
++    const int nunits    = (int) (x_a->ne[0] / QK_K);
++    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
++
++    const int nbytes_ring = MMQ_FEW_NWARPS*2*MMQ_FEW_NROWS*(mmq_few_sram_stride(type_a, 1) + mmq_few_sram_stride(type_b, 1));
++    const int nbytes_red  = (MMQ_FEW_NWARPS - 1)*(2*ncg*4)*warp_size*(int) sizeof(float);
++    const int nbytes_shared = std::max(nbytes_ring, nbytes_red);
++    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_fused_interleaved<type_a, type_b, ncg>), nbytes_shared);
++
++    const bool x_is_constant = mmq_few_is_constant(x_a) && mmq_few_is_constant(x_b);
++    const dim3 block_nums((x_a->ne[1] + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, src1->ne[2], src1->ne[3]);
++    const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
++    const size_t ts_dst = ggml_type_size(glu->type);
++
++    ggml_cuda_kernel_launch(mul_mat_q_few_fused_interleaved<type_a, type_b, ncg>, params,
++        (const char *) x_a->data, (int64_t) x_a->nb[1], (int64_t) x_a->nb[2], (int64_t) x_a->nb[3],
++        (const char *) x_b->data, (int64_t) x_b->nb[1], (int64_t) x_b->nb[2], (int64_t) x_b->nb[3],
++        src1_q, glu->data,
++        nunits, (int) x_a->ne[1], (int) glu->ne[1], (int) (glu->nb[1] / ts_dst),
++        (int) (src1->ne[2] / x_a->ne[2]), (int) (glu->nb[2] / ts_dst),
++        (int) (src1->ne[3] / x_a->ne[3]), (int) (glu->nb[3] / ts_dst),
++        x_is_constant, a_is_gate, ggml_get_glu_op(glu), ggml_get_op_params_f32(glu, 3), glu->type);
++}
++
++template <ggml_type type_a, ggml_type type_b>
++static void launch_mul_mat_q_few_fused_switch_ncg(
++        const ggml_tensor * x_a, const ggml_tensor * x_b, const ggml_tensor * src1, ggml_tensor * glu,
++        const int4 * src1_q, const int ncg, const bool a_is_gate, cudaStream_t stream) {
++    GGML_ASSERT(ncg == 2);
++    launch_mul_mat_q_few_fused_pair<type_a, type_b, 2>(x_a, x_b, src1, glu, src1_q, a_is_gate, stream);
++}
++
++bool ggml_cuda_mmq_few_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
++    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
++        return false;
++    }
++    const ggml_tensor * x_up   = up->src[0];
++    const ggml_tensor * x_gate = gate->src[0];
++    const ggml_tensor * src1   = up->src[1];
++    if (src1 != gate->src[1]) {
++        return false;
++    }
++    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
++        (glu->type  != GGML_TYPE_F32 && glu->type  != GGML_TYPE_BF16)) {
++        return false;
++    }
++    if (!mmq_few_fused_pair_supported(x_up->type, x_gate->type)) {
++        return false;
++    }
++    if (!ggml_are_same_shape(x_up, x_gate) || x_up->ne[0] < 8*QK_K || x_up->ne[0] % QK_K != 0) {
++        return false;
++    }
++    if (ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0)) {
++        return false;
++    }
++    if (ggml_get_op_params_i32(glu, 1) != 0) {
++        return false;
++    }
++    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
++    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU &&
++        glu_op != GGML_GLU_OP_SWIGLU_OAI && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) {
++        return false;
++    }
++    if (glu_op == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return !mmq_few_use_wmma(cc) && ampere_mma_available(cc) && cc < GGML_CUDA_CC_RUBIN;
++}
++
++bool ggml_cuda_should_use_mmq_few_fused(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_MMQ_FEW_FUSION");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (!enabled) {
++        return false;
++    }
++    const int device = ggml_cuda_get_device();
++    if (!ggml_cuda_mmq_few_fusion_matches(up, gate, glu, device)) {
++        return false;
++    }
++    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
++        return false;
++    }
++    const ggml_tensor * x_up   = up->src[0];
++    const ggml_tensor * x_gate = gate->src[0];
++    const ggml_tensor * src1   = up->src[1];
++    const int ncg = mmq_few_ncg(src1->ne[1]);
++    if (ncg != 2) {
++        return false;
++    }
++    const auto bad_padding_clear = [](const ggml_tensor * x) {
++        return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++               ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) &&
++               x->view_src;
++    };
++    if (bad_padding_clear(x_up) || bad_padding_clear(x_gate)) {
++        return false;
++    }
++    if (glu->nb[0] != ggml_type_size(glu->type) || !ggml_is_contiguous(glu)) {
++        return false;
++    }
++    const auto & dev_info = ggml_cuda_info().devices[device];
++    const int cc = dev_info.cc;
++    if (!ggml_cuda_should_use_mmq_few(x_up, src1, nullptr, up, cc) ||
++        !ggml_cuda_should_use_mmq_few(x_gate, src1, nullptr, gate, cc)) {
++        return false;
++    }
++    const int nbytes_ring = MMQ_FEW_NWARPS*2*MMQ_FEW_NROWS*(mmq_few_sram_stride(x_up->type, 1) + mmq_few_sram_stride(x_gate->type, 1));
++    const int nbytes_red  = (MMQ_FEW_NWARPS - 1)*(2*ncg*4)*dev_info.warp_size*(int) sizeof(float);
++    if ((size_t) std::max(nbytes_ring, nbytes_red) > dev_info.smpbo) {
++        return false;
++    }
++    const int align_up   = mmq_few_unaligned(x_up->type,   1) ? (mmq_few_unit_size(x_up->type)   % 4 == 0 ? 4 : 2) : 16;
++    const int align_gate = mmq_few_unaligned(x_gate->type, 1) ? (mmq_few_unit_size(x_gate->type) % 4 == 0 ? 4 : 2) : 16;
++    return ggml_cuda_is_aligned(x_up, align_up) && ggml_cuda_is_aligned(x_gate, align_gate) && ggml_cuda_is_aligned(src1, 16);
++}
++
++void ggml_cuda_mul_mat_q_few_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * x_up, const ggml_tensor * x_gate, const ggml_tensor * src1, ggml_tensor * glu) {
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
++    GGML_ASSERT( glu->type == GGML_TYPE_F32 ||  glu->type == GGML_TYPE_BF16);
++    GGML_ASSERT(mmq_few_ds_layout(x_up->type) == mmq_few_ds_layout(x_gate->type));
++    GGML_ASSERT(src1->ne[1] <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
++    GGML_ASSERT(src1->ne[2] % x_up->ne[2] == 0 && src1->ne[3] % x_up->ne[3] == 0);
++
++    cudaStream_t stream = ctx.stream();
++    const int nunits = (int) (x_up->ne[0] / QK_K);
++    const int ncg    = mmq_few_ncg(src1->ne[1]);
++
++    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(src1->ne[2])*src1->ne[3]*nunits*ncg*MMQ_FEW_Q8_1_INT4);
++    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(x_up->type), /*nvfp4_order =*/ false,
++        src1->ne[0], src1->nb[1]/src1->nb[0], src1->nb[2]/src1->nb[0], src1->nb[3]/src1->nb[0],
++        src1->ne[1], src1->ne[2], src1->ne[3], stream);
++
++    const bool a_is_gate = x_gate->type <= x_up->type;
++    const ggml_tensor * x_a = a_is_gate ? x_gate : x_up;
++    const ggml_tensor * x_b = a_is_gate ? x_up   : x_gate;
++    const ggml_type ta = x_a->type;
++    const ggml_type tb = x_b->type;
++
++#define MMQ_FEW_PAIR_DISPATCH(TA, TB) \
++    if (ta == (TA) && tb == (TB)) { \
++        launch_mul_mat_q_few_fused_switch_ncg<(TA), (TB)>(x_a, x_b, src1, glu, src1_q.get(), ncg, a_is_gate, stream); \
++        return; \
++    }
++    MMQ_FEW_FUSED_PAIRS(MMQ_FEW_PAIR_DISPATCH)
++#undef MMQ_FEW_PAIR_DISPATCH
++    GGML_ABORT("unsupported fused pair in mmq-few");
++}
++
+ #else // !defined(GGML_USE_MUSA)
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+@@ -1771,4 +2619,19 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     return false;
+ }
+ 
++bool ggml_cuda_mmq_few_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
++    GGML_UNUSED_VARS(up, gate, glu, device);
++    return false;
++}
++
++bool ggml_cuda_should_use_mmq_few_fused(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
++    GGML_UNUSED_VARS(up, gate, glu);
++    return false;
++}
++
++void ggml_cuda_mul_mat_q_few_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * x_up, const ggml_tensor * x_gate, const ggml_tensor * src1, ggml_tensor * glu) {
++    GGML_UNUSED_VARS(ctx, x_up, x_gate, src1, glu);
++    GGML_ABORT("few-row MMQ fusion is not supported on MUSA");
++}
++
+ #endif // !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/mmq-few.cuh b/ggml/src/ggml-cuda/mmq-few.cuh
+index c8c9a9a..8a6b1cb 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cuh
++++ b/ggml/src/ggml-cuda/mmq-few.cuh
+@@ -10,3 +10,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+ // fusion: only the scalar weight scale of an NVFP4 or F8_E4M3 src0 (x_scale) and the requested src1 precision of the MUL_MAT, applied in the write-back.
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++
++// Fused gate + up + GLU few-row MMQ (supports both same-type and mixed-type pairs with matching Q8_1 ds_layout).
++bool ggml_cuda_mmq_few_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device);
++bool ggml_cuda_should_use_mmq_few_fused(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
++void ggml_cuda_mul_mat_q_few_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * x_up, const ggml_tensor * x_gate, const ggml_tensor * src1, ggml_tensor * glu);
 diff --git a/ggml/src/ggml-cuda/mmvq-mixed.cu b/ggml/src/ggml-cuda/mmvq-mixed.cu
 new file mode 100644
 index 0000000..35d74a5
@@ -3419,3 +3927,256 @@ index ecd14c6..13ae6ec 100644
      if (rp.n_offs > 0) {
          tmp = ggml_rope_set_offset(tmp, rp.n_offs);
      }
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8b..966c3ba 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -45,6 +45,7 @@ int server_queue::post(server_task && task, bool front) {
+         time_last_task = ggml_time_ms();
+     }
+     condition_tasks.notify_one();
++    worker.notify();
+     return task_id;
+ }
+ 
+@@ -71,6 +72,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+         time_last_task = ggml_time_ms();
+     }
+     condition_tasks.notify_one();
++    worker.notify();
+     return 0;
+ }
+ 
+@@ -80,6 +82,7 @@ void server_queue::defer(server_task && task) {
+     queue_tasks_deferred.push_back(std::move(task));
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
++    worker.notify();
+ }
+ 
+ int server_queue::get_new_id() {
+@@ -106,6 +109,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
+ 
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
++    worker.notify();
+ }
+ 
+ void server_queue::wait_until_no_sleep() {
+@@ -134,9 +138,10 @@ void server_queue::terminate() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     running = false;
+     condition_tasks.notify_all();
++    worker.cv.notify_all();
+ }
+ 
+-bool server_queue::process_new_tasks(bool is_yielding) {
++bool server_queue::process_new_tasks() {
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+         if (!running) {
+@@ -151,59 +156,52 @@ bool server_queue::process_new_tasks(bool is_yielding) {
+         lock.unlock();
+ 
+         QUE_DBG("processing task, id = %d\n", task.id);
+-        if (!callback_new_task(std::move(task), is_yielding)) {
+-            // set it aside, do not put it back in the queue, else we offer it again in a loop
+-            GGML_ASSERT(is_yielding && "a task can only be declined while yielding");
+-            QUE_DBG("task declined, id = %d\n", task.id);
+-            lock.lock();
+-            queue_tasks_unhandled.push_back(std::move(task));
+-        }
++        const bool handled = callback_new_task(std::move(task), false);
++        GGML_ASSERT(handled && "a task can only be declined while yielding");
+     }
+ }
+ 
+ void server_queue::worker_loop() {
++    // the worker stays in this loop across yields, so the end of a yield does not wait for it to wake up
++    std::unique_lock<std::mutex> lock(mutex_tasks);
+     while (true) {
+-        {
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            // wait on busy instead of yielding - busy stays set even when the yield already ended
+-            worker.cv.wait(lock, [&]{
+-                return worker.stop || worker.busy;
+-            });
+-            if (worker.stop) {
+-                return;
+-            }
++        worker.cv.wait(lock, [&]{
++            return worker.stop || !running || (worker.yielding && !queue_tasks.empty());
++        });
++        if (worker.stop || !running) {
++            return;
+         }
+ 
+-        // process tasks while the yield is active
+-        while (true) {
+-            bool terminated = false;
+-            try {
+-                // note: do not hold any lock here, the callback may post new tasks
+-                terminated = process_new_tasks(true);
+-            } catch (...) {
+-                std::unique_lock<std::mutex> lock(mutex_tasks);
+-                worker.exception = std::current_exception();
+-                break;
+-            }
++        server_task task = std::move(queue_tasks.front());
++        queue_tasks.pop_front();
++        worker.processing = true;
++        lock.unlock();
+ 
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            if (terminated || worker.stop || !worker.yielding) {
+-                break;
+-            }
+-            if (!queue_tasks.empty()) {
+-                continue; // a new task arrived in the meantime
+-            }
+-            condition_tasks.wait(lock, [&]{
+-                return worker.stop || !running || !worker.yielding || !queue_tasks.empty();
+-            });
++        // note: do not hold any lock here, the callback may post new tasks
++        QUE_DBG("processing task, id = %d\n", task.id);
++        bool handled = true;
++        std::exception_ptr exception;
++        try {
++            handled = callback_new_task(std::move(task), true);
++        } catch (...) {
++            exception = std::current_exception();
+         }
+ 
+-        // signal to yield_to_queue() that no more tasks will be processed
+-        {
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            worker.busy = false;
++        lock.lock();
++        if (!handled) {
++            // set it aside, do not put it back in the queue, else we offer it again in a loop
++            QUE_DBG("task declined, id = %d\n", task.id);
++            queue_tasks_unhandled.push_back(std::move(task));
++        }
++        if (exception && !worker.exception) {
++            worker.exception = exception;
++        } else if (exception) {
++            QUE_WRN("%s", "a task failed on the worker, only the first exception of a yield is rethrown\n");
++        }
++        worker.processing = false;
++        if (!worker.yielding) {
++            condition_tasks.notify_all(); // the end of the yield waits for this task
+         }
+-        condition_tasks.notify_all();
+     }
+ }
+ 
+@@ -216,7 +214,6 @@ void server_queue::worker_stop() {
+         worker.stop = true;
+     }
+     worker.cv.notify_one();
+-    condition_tasks.notify_all();
+     worker.thread.join();
+ }
+ 
+@@ -227,11 +224,12 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ 
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+-        GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
+-        worker.busy     = true;
++        GGML_ASSERT(!worker.yielding && "yield_to_queue() cannot be nested");
+         worker.yielding = true;
++        if (!queue_tasks.empty()) {
++            worker.cv.notify_one();
++        }
+     }
+-    worker.cv.notify_one();
+ 
+     // run the work on the current thread, so that all ggml compute stays on the same thread
+     std::exception_ptr exception;
+@@ -244,11 +242,10 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+ 
+-        // the yield is over, wait for the worker to finish its current task
++        // the yield is over, wait only if the worker is still running a task
+         worker.yielding = false;
+-        condition_tasks.notify_all();
+         condition_tasks.wait(lock, [&]{
+-            return !worker.busy;
++            return !worker.processing;
+         });
+ 
+         // put the declined tasks back, keeping their order
+@@ -277,13 +274,16 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ }
+ 
+ void server_queue::start_loop(int64_t idle_sleep_ms) {
+-    time_last_task = ggml_time_ms();
+-
+     // spawn the worker thread used by yield_to_queue()
+     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");
+-    worker.stop     = false;
+-    worker.busy     = false;
+-    worker.yielding = false;
++    {
++        // tasks may be posted before the loop starts, post() reads worker.yielding and writes time_last_task
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        time_last_task    = ggml_time_ms();
++        worker.stop       = false;
++        worker.yielding   = false;
++        worker.processing = false;
++    }
+     worker.thread = std::thread([this]() { worker_loop(); });
+ 
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+@@ -298,7 +298,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+ 
+     while (true) {
+         QUE_DBG("%s", "processing new tasks\n");
+-        if (process_new_tasks(false)) {
++        if (process_new_tasks()) {
+             break; // terminate
+         }
+ 
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628..e2d2227 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -34,11 +34,18 @@ private:
+     // used by yield_to_queue, all fields are guarded by mutex_tasks
+     struct worker_t {
+         std::thread             thread;
+-        std::condition_variable cv;        // the worker sleeps on this until a yield starts
+-        std::exception_ptr      exception; // exception thrown while processing tasks, if any
+-        bool stop     = false;
+-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+-        bool yielding = false; // work() is still running on the start_loop() thread
++        std::condition_variable cv;        // the worker sleeps on this until a yield is active and a task is queued
++        std::exception_ptr      exception; // first exception thrown while processing tasks, if any
++        bool stop       = false;
++        bool yielding   = false; // work() is still running on the start_loop() thread
++        bool processing = false; // the worker is running a task callback, the end of a yield waits for it
++
++        // wake the worker for a queued task if a yield is active, the caller holds mutex_tasks
++        void notify() {
++            if (yielding) {
++                cv.notify_one();
++            }
++        }
+     };
+     worker_t worker;
+ 
+@@ -145,10 +152,9 @@ public:
+ private:
+     void cleanup_pending_task(int id_target);
+ 
+-    // process all pending tasks in the queue
++    // process all pending tasks in the queue on the start_loop() thread
+     // returns true if the queue is terminated, false if there is no more task to process
+-    // while yielding, declined tasks are moved to queue_tasks_unhandled
+-    bool process_new_tasks(bool is_yielding);
++    bool process_new_tasks();
+ 
+     // for worker_t
+     void worker_loop();
